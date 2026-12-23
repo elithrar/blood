@@ -1,0 +1,237 @@
+namespace blood.mcs51;
+
+priv fn test_byte(mut g: Generator, src: Value, yes: bool, to: str) fails { Fault } {
+    if src.addr == CY { branch(mut g, [if yes { 0x40 } else { 0x50 }], to) }
+    else if bit(src.addr) { branch(mut g, [if yes { 0x20 } else { 0x30 }, src.addr - BIT], to) }
+    else if src.addr >= IMM {
+        if (src.addr != IMM) == yes { transfer(mut g, .Jump, to) }
+    } else {
+        load(mut g, src.addr)?
+        for i in 1..src.width { alu(mut g, 0x44, src.addr + i)? }
+        branch(mut g, [if yes { 0x70 } else { 0x60 }], to)
+    }
+}
+
+priv fn compare(mut g: Generator, op: std.meta.BinOp, a: Value, b: Value, yes: bool, to: str) fails { Fault } {
+    if op is .Eq | .Ne {
+        let unequal = (op is .Ne) == yes
+        if b.addr == IMM { test_byte(mut g, a, unequal, to)?; return }
+        if a.addr == IMM { test_byte(mut g, b, unequal, to)?; return }
+        if a.width == 1 && b.width == 1 && !bit(a.addr) && !bit(b.addr) {
+            if b.addr == ACC { alu(mut g, 0x64, a.addr)? }
+            else { load(mut g, a.addr)?; alu(mut g, 0x64, b.addr)? }
+            test_byte(mut g, Value { addr: ACC }, unequal, to)?
+            return
+        }
+        let fail_label = fresh(mut g)
+        let dst = if unequal { to.clone() } else { fail_label.clone() }
+        let right = if bit(b.addr) { copy_value(mut g, b)? } else { b }
+        for i in 0..std.num.max(a.width, b.width) {
+            load(mut g, byte_at(a, i))?
+            alu(mut g, 0x64, byte_at(right, i))?
+            branch(mut g, [0x70], dst)
+        }
+        if !unequal { transfer(mut g, .Jump, to); mark(mut g, fail_label) }
+        return
+    }
+    let reverse = op is .Gt | .Le
+    let left = if reverse { b } else { a }
+    let right = if reverse { a } else { b }
+    if right.addr == ACC && left.addr != ACC { right = copy_value(mut g, right)? }
+    emit(mut g, [0xc3])
+    for i in 0..std.num.max(left.width, right.width) {
+        load(mut g, byte_at(left, i))?
+        alu(mut g, 0x94, byte_at(right, i))?
+    }
+    test_byte(mut g, Value { addr: CY }, (op is .Gt | .Lt) == yes, to)?
+}
+
+priv fn condition(tree: blood.Surface, mut g: Generator, id: blood.SurfaceExprId, yes: bool, to: str) fails { Fault } {
+    match tree.exprs[id.index()].kind {
+        .Unary { op: .Not, operand } => condition(tree, mut g, operand, !yes, to)?
+        .Binary { op, lhs, rhs } => {
+            if op is .And | .Or {
+                if (op is .Or) == yes {
+                    condition(tree, mut g, lhs, yes, to)?
+                    condition(tree, mut g, rhs, yes, to)?
+                } else {
+                    let skip = fresh(mut g)
+                    condition(tree, mut g, lhs, !yes, skip)?
+                    condition(tree, mut g, rhs, yes, to)?
+                    mark(mut g, skip)
+                }
+            } else if op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge {
+                let (a, b) = operands(tree, mut g, lhs, rhs)?
+                compare(mut g, op, a, b, yes, to)?
+            } else { fail problem(g, "expected a comparison or boolean expression") }
+        }
+        .DotCall { recv, member, args, .. } => {
+            if source_path_or_empty(tree, recv) != "MCS51" { fail problem(g, "unknown conditional service") }
+            side_effect_branch(tree, mut g, member, args, yes, to)?
+        }
+        _ => {
+            let src = value(tree, mut g, id)?
+            test_byte(mut g, src, yes, to)?
+        }
+    }
+}
+
+/// An explicit-ABI tail call passes only the hardware context. Consecutive
+/// functions can then share an epilogue without allocating a return address.
+priv fn tail_name(tree: blood.Surface, g: Generator, id: blood.SurfaceExprId) -> Option<str> fails { Fault } {
+    if !g.layout.explicit { return .None }
+    match tree.exprs[id.index()].kind {
+        .Block { stmts, tail } => {
+            if stmts.is_empty() && tail is .Some(last) { return tail_name(tree, g, last)? }
+            if stmts.len() == 1 && tail is .None { return tail_name(tree, g, stmts[0])? }
+            .None
+        }
+        .Return { value: .Some(ret) } => {
+            let .Call { callee, args, .. } = tree.exprs[ret.index()].kind else { return .None }
+            let name = source_path(tree, callee)?
+            let callee_fn = g.functions.lookup(name) ?? fail problem(g, "unknown tail call '$name'")
+            if !callee_fn.params.is_empty() || callee_fn.result.width != 0 { return .None }
+            if !callee_fn.device.is_empty() {
+                let caller = g.functions.lookup(g.owner) ?? fail problem(g, "invalid tail call")
+                if args.len() != 1 || source_path(tree, args[0].value)? != caller.device {
+                    fail problem(g, "tail calls must forward the same Device")
+                }
+            }
+            .Some(name.clone())
+        }
+        _ => .None
+    }
+}
+
+priv fn result_slot(g: Generator) -> Value fails { Fault } {
+    let current = g.functions.lookup(g.owner) ?? fail problem(g, "missing enclosing function")
+    current.result
+}
+
+priv fn empty_body(tree: blood.Surface, id: blood.SurfaceExprId) -> bool {
+    match tree.exprs[id.index()].kind {
+        .Lit { spelling: "()" } => true
+        .Tuple { items } => items.is_empty()
+        .Block { stmts, tail } => {
+            if !stmts.is_empty() { return false }
+            if tail is .Some(last) { return empty_body(tree, last) }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn finish(mut g: Generator) {
+    if !g.layout.explicit && g.owner == "main" {
+        let halt = fresh(mut g)
+        mark(mut g, halt)
+        transfer(mut g, .Jump, halt)
+    } else if !g.layout.explicit && vector(g.owner) != 0 {
+        for addr in [0x83u64, 0x82, 0xf0, 0xe0, 0xd0] { emit(mut g, [0xd0, addr]) }
+        emit(mut g, [0x32])
+    } else { emit(mut g, [0x22]) }
+}
+
+priv fn statement(tree: blood.Surface, mut g: Generator, id: blood.SurfaceExprId, last: bool) -> bool fails { Fault } {
+    let top = g.next
+    let terminal = emit_statement(tree, mut g, id, last)?
+    g.next = top
+    terminal
+}
+
+priv fn emit_statement(tree: blood.Surface, mut g: Generator, id: blood.SurfaceExprId, last: bool) -> bool fails { Fault } {
+    let expr = tree.exprs[id.index()]
+    g.line = line_of(g, expr.span.lo)
+    match expr.kind {
+        .Block { stmts, tail } => {
+            for stmt in stmts {
+                if statement(tree, mut g, stmt, false)? { return true }
+            }
+            if tail is .Some(v) { return statement(tree, mut g, v, last)? }
+        }
+        .Let { name, ty, value: init, body } => {
+            let width = if ty is .Some(t) { scalar_width(tree, t)? } else { width_of(tree, g, init)? }
+            let slot = allocate(mut g, width)?
+            let next = g.next
+            evaluate(tree, mut g, slot, init)?
+            g.next = next
+            let previous = g.locals.lookup(name)
+            g.locals.insert(name.clone(), slot)
+            let terminal = statement(tree, mut g, body, last)?
+            if previous is .Some(old) { g.locals.insert(name.clone(), old) } else { g.locals.remove(name) }
+            return terminal
+        }
+        .Assign { place: lhs, value: rhs } => {
+            let dst = place(tree, g, lhs)?
+            evaluate(tree, mut g, dst, rhs)?
+        }
+        .Return { value: ret } => {
+            if tail_name(tree, g, id)? is .Some(name) { transfer(mut g, .Jump, name); return true }
+            let dst = result_slot(g)?
+            if ret is .Some(value) { evaluate(tree, mut g, dst, value)? }
+            finish(mut g)
+            return true
+        }
+        .If { cond, then_branch, else_branch } => {
+            if simple(tree, g, cond)? is .Some(flag) && flag.addr >= IMM {
+                if flag.addr != IMM { return statement(tree, mut g, then_branch, last)? }
+                if else_branch is .Some(other) { return statement(tree, mut g, other, last)? }
+                return false
+            }
+            if else_branch is .None && tail_name(tree, g, then_branch)? is .Some(target) {
+                condition(tree, mut g, cond, true, target)?
+                return false
+            }
+            let skip = fresh(mut g)
+            condition(tree, mut g, cond, false, skip)?
+            let first = statement(tree, mut g, then_branch, last)?
+            if else_branch is .Some(other) {
+                let done = fresh(mut g)
+                if !first { transfer(mut g, .Jump, done) }
+                mark(mut g, skip)
+                let second = statement(tree, mut g, other, last)?
+                if !first { mark(mut g, done) }
+                return first && second
+            }
+            mark(mut g, skip)
+        }
+        .While { cond, body } => {
+            let start = fresh(mut g)
+            if empty_body(tree, body) {
+                mark(mut g, start)
+                condition(tree, mut g, cond, true, start)?
+                return false
+            }
+            let done = fresh(mut g)
+            let outer = g.stop.clone()
+            let head = g.again.clone()
+            g.stop = done.clone()
+            g.again = start.clone()
+            mark(mut g, start)
+            condition(tree, mut g, cond, false, done)?
+            if !statement(tree, mut g, body, false)? { transfer(mut g, .Jump, start) }
+            mark(mut g, done)
+            g.stop = outer
+            g.again = head
+        }
+        .Tuple { items } => {
+            if !items.is_empty() { fail problem(g, "tuple expressions require a different target") }
+        }
+        .Lit { spelling: "()" } => {}
+        .Break { .. } | .Recur { .. } => {
+            let label = if expr.kind is .Recur { .. } { g.again.clone() } else { g.stop.clone() }
+            if label.is_empty() { fail problem(g, "loop transfer outside while") }
+            transfer(mut g, .Jump, label)
+            return true
+        }
+        _ => {
+            let dest = if last { result_slot(g)? } else { unit() }
+            if dest.width == 0 && !(expr.kind is .Call { .. } | .DotCall { .. }) {
+                fail problem(g, "expected an assignment, function call or control statement")
+            }
+            evaluate(tree, mut g, dest, id)?
+            if expr.kind is .DotCall { member, .. } && member == "complete_interrupt" { return true }
+        }
+    }
+    false
+}

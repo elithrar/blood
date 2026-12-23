@@ -1,0 +1,128 @@
+/// Lower the typed MCS51 service to on-chip resources. No text assembly or
+/// opaque opcode escape is part of the target ABI.
+namespace blood.mcs51;
+
+priv fn unit() -> Value { Value { addr: 0, width: 0 } }
+
+priv fn indirect_byte(g: Generator, index: Value) -> Value fails { Fault } {
+    if index.addr != REG && index.addr != REG + 1 { fail problem(g, "indirect access requires R0 or R1") }
+    Value { addr: INDIRECT + index.addr - REG }
+}
+
+priv fn direct_arg(g: Generator, v: Value) -> u64 fails { Fault } {
+    if v.addr >= 256 || v.width != 1 { fail problem(g, "expected a direct byte address") }
+    v.addr
+}
+
+priv fn compare_bytes(g: Generator, a: Value, b: Value) -> Vec<u64> fails { Fault } {
+    if a.addr == ACC {
+        if b.addr >= IMM { return [0xb4, b.addr - IMM] }
+        if b.addr < 256 { return [0xb5, b.addr] }
+    }
+    if bank(a.addr) && b.addr >= IMM { return [0xb8 + a.addr - REG, b.addr - IMM] }
+    if indirect(a.addr) && b.addr >= IMM { return [0xb6 + a.addr - INDIRECT, b.addr - IMM] }
+    fail problem(g, "unsupported compare-and-branch operands")
+}
+
+priv fn operation(tree: blood.Surface, mut g: Generator, member: str, args: [blood.SurfaceArg]) -> Value fails { Fault } {
+    let count = args.len()
+    let acc = Value { addr: ACC }
+    let page = member == "page_read" || member == "page_write"
+    if page || member == "xread" || member == "xwrite" || member == "code_byte" {
+        let read = member == "xread" || member == "page_read"
+        if (read && count != 1) || (!read && count != 2) { fail problem(g, "wrong bus operand count") }
+        let address = value(tree, mut g, args[0].value)?
+        let data = if read { unit() } else { value(tree, mut g, args[1].value)? }
+        let opcode: u64 = if read { 0xe0 } else if member == "code_byte" { 0x93 } else { 0xf0 }
+        if page {
+            if !bank(address.addr) || address.addr > REG + 1 || !g.layout.explicit { fail problem(g, "external page access requires explicit R0 or R1") }
+            opcode += 2 + address.addr - REG
+        } else {
+            assign(mut g, Value { addr: DPL, width: 2 }, address)?
+        }
+        if !read { load(mut g, data.addr)? }
+        emit(mut g, [opcode])
+        if !read && member != "code_byte" { return unit() }
+        return acc
+    }
+    if !g.layout.explicit { fail problem(g, "MCS51.$member requires the explicit register ABI") }
+    if count == 0 {
+        if member == "delay_cycle" { emit(mut g, [0]); return unit() }
+        if member == "complete_interrupt" { emit(mut g, [0x32]); return unit() }
+    }
+    if count == 1 {
+        let a = place(tree, g, args[0].value)?
+        if member == "push" || member == "pop" {
+            let direct = direct_arg(g, a)?
+            emit(mut g, [if member == "push" { 0xc0 } else { 0xd0 }, direct])
+            return unit()
+        }
+        if member == "indirect_read" { return indirect_byte(g, a)? }
+        let opcode: u64 = if member == "rotate_left" { 0x23 }
+            else if member == "rotate_right" { 0x03 }
+            else if member == "rotate_carry_left" { 0x33 }
+            else if member == "rotate_carry_right" { 0x13 }
+            else if member == "swap_nibbles" { 0xc4 }
+            else if member == "decimal_adjust" { 0xd4 }
+            else { fail problem(g, "unknown MCS51 operation '$member'") }
+        load(mut g, a.addr)?
+        emit(mut g, [opcode])
+        return acc
+    }
+    if count == 2 {
+        let a = value(tree, mut g, args[0].value)?
+        let b = value(tree, mut g, args[1].value)?
+        if member == "indirect_write" {
+            let dst = indirect_byte(g, a)?
+            assign(mut g, dst, b)?
+            return unit()
+        }
+        if member == "add_carry" || member == "add_flags" || member == "sub_borrow" {
+            load(mut g, a.addr)?
+            let op: u64 = if member == "add_carry" { 0x34 } else if member == "add_flags" { 0x24 } else { 0x94 }
+            alu(mut g, op, b.addr)?
+            return acc
+        }
+        if member == "compare" {
+            let bytes = compare_bytes(g, a, b)?
+            bytes.push(0)
+            emit(mut g, bytes)
+            return unit()
+        }
+        if member == "exchange" {
+            if a.addr != ACC { fail problem(g, "exchange must start with the accumulator") }
+            if b.addr < 256 { emit(mut g, [0xc5, b.addr]) }
+            else if bank(b.addr) { emit(mut g, [0xc8 + b.addr - REG]) }
+            else { fail problem(g, "expected direct or banked register for exchange") }
+            return unit()
+        }
+        if member == "multiply" || member == "divmod" {
+            if a.addr != ACC || b.addr != BREG { fail problem(g, "product and quotient/remainder require ACC and B") }
+            if member == "multiply" { emit(mut g, [0xa4]) } else { emit(mut g, [0x84]) }
+            return unit()
+        }
+    }
+    fail problem(g, "invalid call to MCS51.$member")
+}
+
+priv fn side_effect_branch(tree: blood.Surface, mut g: Generator, member: str, args: [blood.SurfaceArg], yes: bool, to: str) fails { Fault } {
+    let bytes: Vec<u64> = []
+    if member == "different" && args.len() == 2 {
+        let a = value(tree, mut g, args[0].value)?
+        let b = value(tree, mut g, args[1].value)?
+        bytes = compare_bytes(g, a, b)?
+    } else if args.len() == 1 {
+        let a = place(tree, g, args[0].value)?.addr
+        if member == "take" && bit(a) { bytes = [0x10, a - BIT] }
+        else if member == "decrement" && bank(a) { bytes = [0xd8 + a - REG] }
+        else if member == "decrement" && a < 256 { bytes = [0xd5, a] }
+    }
+    if bytes.is_empty() || !g.layout.explicit { fail problem(g, "invalid MCS51.$member condition") }
+    if yes { branch(mut g, bytes, to) }
+    else {
+        let next = fresh(mut g)
+        branch(mut g, bytes, next)
+        transfer(mut g, .Jump, to)
+        mark(mut g, next)
+    }
+}

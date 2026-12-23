@@ -1,0 +1,156 @@
+namespace blood.mcs51;
+
+priv fn declare_device(tree: blood.Surface, mut g: Generator, fields: [blood.SurfaceField]) fails { Fault } {
+    for field in fields {
+        let found = false
+        let width = scalar_width(tree, field.ty)?
+        for prefix in ["IRAM_", "REG_", "BIT_", "SFR_"] {
+            if g.constants.lookup("$prefix${field.name}") is .Some(value) {
+                if found { fail problem(g, "multiple bindings for ${field.name}") }
+                if (prefix == "BIT_") != (type_name(tree, field.ty) == "bool") {
+                    fail problem(g, "BIT_ fields must be bool, other fields must be unsigned integers")
+                }
+                let slot = binding(g, prefix, value.addr - IMM, width)?
+                g.fields.insert(field.name.clone(), slot)
+                found = true
+            }
+        }
+        if !found { fail problem(g, "missing hardware binding for ${field.name}") }
+    }
+}
+
+priv fn declare(tree: blood.Surface, mut g: Generator) fails { Fault } {
+    for item in tree.items {
+        g.line = line_of(g, item.span.lo)
+        g.owner = item.name.clone()
+        match item.kind {
+            .Struct { fields } => {
+                if item.name != "Device" { fail problem(g, "only the Device address map can be a struct") }
+                declare_device(tree, mut g, fields)?
+            }
+            .Service { .. } => {
+                if item.name != "MCS51" { fail problem(g, "only the MCS51 peripheral service is available") }
+            }
+            .Const { .. } | .Test { .. } => {}
+            .Fn { generics, params, ret, fails_row, needs_row, .. } => {
+                if !(fails_row is .None) { fail problem(g, "failure rows are unavailable on this target") }
+                if needs_row is .Some(services) {
+                    for resource in services {
+                        if type_name(tree, resource) != "MCS51" { fail problem(g, "only the MCS51 service can be provided") }
+                    }
+                }
+                if !generics.is_empty() || !item.contracts.is_empty() {
+                    fail problem(g, "generics and runtime contracts are unavailable on this target")
+                }
+                let entry = Routine { vector: vector(item.name) }
+                if entry.vector == 0x2b && g.layout.model != 8052 { fail problem(g, "timer 2 requires an 8052") }
+                for param in params {
+                    if type_name(tree, param.ty) == "Device" {
+                        if !entry.device.is_empty() || !entry.params.is_empty() {
+                            fail problem(g, "Device must be the first and only device parameter")
+                        }
+                        entry.device = param.name.clone()
+                    } else {
+                        if param.binder is .Mut { .. } { fail problem(g, "only Device parameters can be mutable") }
+                        let slot = allocate(mut g, scalar_width(tree, param.ty)?)?
+                        entry.params.push(slot)
+                    }
+                }
+                if ret is .Some(ty) { entry.result = allocate(mut g, scalar_width(tree, ty)?)? }
+                if entry.vector != 0 || item.name == "main" || item.name == "reset" {
+                    if !entry.params.is_empty() || entry.result.width != 0 {
+                        fail problem(g, "startup and interrupt handlers take just an optional Device and return unit")
+                    }
+                }
+                g.functions.insert(item.name.clone(), move entry)
+            }
+            _ => fail problem(g, "unsupported declaration on the MCS-51 target")
+        }
+    }
+    g.low = g.next
+    g.high = g.next
+}
+
+priv fn address(g: Generator, name: str) -> Option<u64> {
+    if g.constants.lookup("AT_$name") is .Some(site) { return .Some(site.addr - IMM) }
+    .None
+}
+
+priv fn tables(tree: blood.Surface, mut g: Generator) fails { Fault } {
+    for item in tree.items {
+        let .Some(desc) = g.arrays.lookup(item.name) else { continue }
+        let .Const { value, .. } = item.kind else { continue }
+        g.owner = item.name.clone()
+        g.line = line_of(g, item.span.lo)
+        if address(g, item.name) is .Some(at) { origin(mut g, at) }
+        mark(mut g, item.name)
+        let data: Vec<u64> = []
+        if g.strings.lookup(item.name) is .Some(text) {
+            for i in 0..text.len { data.push(text.byte(i).to_u64()) }
+        } else {
+            let .List { items } = tree.exprs[value.index()].kind else { fail problem(g, "invalid ROM data") }
+            for id in items {
+                let n = constant(tree, g, id)?
+                if desc.width == 2 && g.layout.big_endian { data.push(n >> 8) }
+                data.push(n & 255)
+                if desc.width == 2 && !g.layout.big_endian { data.push(n >> 8) }
+            }
+        }
+        g.parts.push(Part { kind: .Table, data: move data, line: g.line })
+    }
+}
+
+priv fn source_path(tree: blood.Surface, id: blood.SurfaceExprId) -> str fails { Fault } {
+    if tree.exprs[id.index()].kind is .Path { name } { return name.clone() }
+    fail Fault { message: "expected a simple function, receiver or constant name" }
+}
+
+priv fn simple(tree: blood.Surface, g: Generator, id: blood.SurfaceExprId) -> Option<Value> fails { Fault } {
+    match tree.exprs[id.index()].kind {
+        .Lit { spelling } => .Some(literal(spelling)?)
+        .Path { name } => {
+            if g.locals.lookup(name) is .Some(slot) { return .Some(slot) }
+            if g.constants.lookup(name) is .Some(v) { return .Some(v) }
+            fail problem(g, "unknown byte, word or boolean '$name'")
+        }
+        .Field { base, name } => {
+            if name == "len" && g.arrays.lookup(source_path_or_empty(tree, base)) is .Some(table) {
+                return .Some(immediate(table.addr, if table.addr > 255 { 2 } else { 1 }))
+            }
+            let entry = g.functions.lookup(g.owner) ?? fail problem(g, "field outside function")
+            if source_path(tree, base)? != entry.device { fail problem(g, "expected a mapped Device field") }
+            .Some(g.fields.lookup(name) ?? fail problem(g, "missing address for $name"))
+        }
+        _ => .None
+    }
+}
+
+priv fn place(tree: blood.Surface, g: Generator, id: blood.SurfaceExprId) -> Value fails { Fault } {
+    let v = simple(tree, g, id)? ?? fail problem(g, "expected an addressable byte, bit or word")
+    if v.addr >= IMM { fail problem(g, "constant destination") }
+    v
+}
+
+priv fn width_of(tree: blood.Surface, g: Generator, id: blood.SurfaceExprId) -> u64 fails { Fault } {
+    if simple(tree, g, id)? is .Some(v) { return v.width }
+    match tree.exprs[id.index()].kind {
+        .Index { base, .. } => {
+            let name = source_path(tree, base)?
+            let array = g.arrays.lookup(name) ?? fail problem(g, "expected an immutable table")
+            array.width
+        }
+        .DotCall { member, .. } => if member == "to_u32" { 4 } else if member == "to_u16" { 2 } else { 1 }
+        .Call { callee, .. } => {
+            let name = source_path(tree, callee)?
+            let entry = g.functions.lookup(name) ?? fail problem(g, "unknown function '$name'")
+            entry.result.width
+        }
+        .Binary { op, lhs, rhs } => {
+            if op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .And | .Or { return 1 }
+            if op is .Shl | .Shr { return width_of(tree, g, lhs)? }
+            std.num.max(width_of(tree, g, lhs)?, width_of(tree, g, rhs)?)
+        }
+        .Unary { operand, .. } => width_of(tree, g, operand)?
+        _ => fail problem(g, "cannot infer the size of this value")
+    }
+}
