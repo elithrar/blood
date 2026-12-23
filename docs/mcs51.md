@@ -37,7 +37,7 @@ blood build --target mcs51 hello.blood -o hello.bin
 Each build emits a complete image, including erased bytes (`FF`), plus a
 text map beside it. The output extensions `.hex` and `.ihx` select Intel
 HEX with checksums. Other extensions select raw bytes. Omit `-o` for
-`hello.bin`. Code starts at address 0. A map entry records the PC, bytes,
+`hello.bin` in the current directory. Code starts at address 0. A map entry records the PC, bytes,
 target if any, and 1-based line number. Line 0 indicates compiler startup
 or a vector. A single statement can own several instructions.
 
@@ -110,14 +110,21 @@ recursion and concurrent reuse by foreground and interrupt code. Shared
 peripheral data and multi-byte accesses still need application-level
 synchronization.
 
-The following optional service is intrinsic. Its calls access the external
-data bus or the code bus on the MCU.
+The following optional service accesses the external data bus or code bus.
+Declare only the operations you use. The compiler checks their signatures.
+For a managed entry that needs this service, use `reset` in place of
+`main`. Blood checks `main` as a host root, which requires a service layer.
+The managed startup, stack and interrupt rules still apply to `reset`.
 
 ```blood
 pub service MCS51 {
     fn xread(address: u16) -> u8
     fn xwrite(address: u16, data: u8)
     fn code_byte(base: u16, offset: u8) -> u8
+}
+
+pub fn reset() needs { MCS51 } {
+    MCS51.xwrite(0x1001, MCS51.xread(0x1000))
 }
 ```
 

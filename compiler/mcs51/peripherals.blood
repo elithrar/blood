@@ -4,6 +4,42 @@ namespace blood.mcs51;
 
 priv fn unit() -> Value { Value { addr: 0, width: 0 } }
 
+/// The frontend checks a call against the program's declaration. Also
+/// check that declaration against the actual machine operation.
+priv fn check_service(tree: blood.Surface, g: Generator, item: blood.SurfaceItem) fails { Fault } {
+    let name = item.name
+    let expected = match name {
+        "xread" => "(u16) -> u8"
+        "xwrite" => "(u16, u8) -> ()"
+        "code_byte" => "(u16, u8) -> u8"
+        "delay_cycle" | "complete_interrupt" => "() -> ()"
+        "multiply" | "divmod" | "exchange" => "(mut u8, mut u8) -> ()"
+        "add_flags" | "add_carry" | "sub_borrow" => "(u8, u8) -> u8"
+        "compare" | "page_write" | "indirect_write" => "(u8, u8) -> ()"
+        "different" => "(u8, u8) -> bool"
+        "take" => "(mut bool) -> bool"
+        "decrement" => "(mut u8) -> bool"
+        "push" => "(u8) -> ()"
+        "pop" => "(mut u8) -> ()"
+        "page_read" | "indirect_read" | "rotate_left" | "rotate_right" |
+        "rotate_carry_left" | "rotate_carry_right" | "swap_nibbles" | "decimal_adjust" => "(u8) -> u8"
+        _ => fail problem(g, "unknown operation MCS51.$name")
+    }
+    let .Sig { generics, params, ret, needs_row, fails_row } = item.kind else {
+        fail problem(g, "expected an MCS51 operation signature")
+    }
+    let types: Vec<str> = []
+    for param in params {
+        let mode = match param.binder { .View { .. } => "", .Mut { .. } => "mut ", .Move { .. } => "move " }
+        types.push("$mode${type_name(tree, param.ty)}")
+    }
+    let result = if ret is .Some(ty) { type_name(tree, ty) } else { "()" }
+    if "(${std.text.join(types, ", ")}) -> $result" != expected || !generics.is_empty() ||
+        needs_row is .Some(_) || !(fails_row is .None) || item.extern_binding is .Some(_) {
+        fail problem(g, "expected MCS51.$name$expected")
+    }
+}
+
 priv fn indirect_byte(g: Generator, index: Value) -> Value fails { Fault } {
     if index.addr != REG && index.addr != REG + 1 { fail problem(g, "indirect access requires R0 or R1") }
     Value { addr: INDIRECT + index.addr - REG }
@@ -31,13 +67,20 @@ priv fn operation(tree: blood.Surface, mut g: Generator, member: str, args: [blo
     if page || member == "xread" || member == "xwrite" || member == "code_byte" {
         let read = member == "xread" || member == "page_read"
         if (read && count != 1) || (!read && count != 2) { fail problem(g, "wrong bus operand count") }
-        let address = value(tree, mut g, args[0].value)?
-        let data = if read { unit() } else { value(tree, mut g, args[1].value)? }
+        let address = value_in(tree, mut g, args[0].value, if page { 1 } else { 2 })?
+        if !read && !page && simple(tree, g, args[1].value)? is .None {
+            // A nested bus read is allowed to overwrite DPTR.
+            address = copy_value(mut g, address)?
+        }
+        let data = if read { unit() } else { value_in(tree, mut g, args[1].value, 1)? }
         let opcode: u64 = if read { 0xe0 } else if member == "code_byte" { 0x93 } else { 0xf0 }
         if page {
             if !bank(address.addr) || address.addr > REG + 1 || !g.layout.explicit { fail problem(g, "external page access requires explicit R0 or R1") }
             opcode += 2 + address.addr - REG
         } else {
+            if !read && address.addr != DPL && (data.addr == DPL || data.addr == DPL + 1) {
+                data = copy_value(mut g, data)?
+            }
             assign(mut g, Value { addr: DPL, width: 2 }, address)?
         }
         if !read { load(mut g, data.addr)? }

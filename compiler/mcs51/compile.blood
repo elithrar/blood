@@ -1,8 +1,14 @@
 namespace blood.mcs51;
 
 priv fn vectors(tree: blood.Surface, mut g: Generator) fails { Fault } {
-    let start = if g.layout.explicit { "reset" } else { "main" }
+    // A normal Blood main is a host root and cannot request a user service
+    // without a layer. A hardware reset entry can request MCS51 directly.
+    let start = if g.layout.explicit || (!g.functions.contains("main") && g.functions.contains("reset")) { "reset" } else { "main" }
     if !g.functions.contains(start) { fail Fault { message: "missing '$start' entry function" } }
+    if !g.layout.explicit && g.functions.contains("main") && g.functions.contains("reset") {
+        fail Fault { message: "choose either main or reset as the managed entry" }
+    }
+    g.start = start.clone()
     g.line = 0
     transfer(mut g, .Jump, start)
     if g.layout.explicit {
@@ -23,7 +29,7 @@ priv fn vectors(tree: blood.Surface, mut g: Generator) fails { Fault } {
     origin(mut g, if g.layout.model == 8051 { 0x2b } else { 0x33 })
     mark(mut g, ".startup")
     emit(mut g, [0x75, 0x81, g.layout.stack])
-    transfer(mut g, .Jump, "main")
+    transfer(mut g, .Jump, start)
     g.parts[0].target = ".startup"
 }
 
@@ -133,7 +139,7 @@ priv fn check_frames(tree: blood.Surface, g: Generator) fails { Fault } {
         return
     }
     let available: u64 = if g.layout.model == 8052 { 256 } else { 128 }
-    let total = g.layout.stack + 1 + (depth.get("main") ?? 0) + largest + second
+    let total = g.layout.stack + 1 + (depth.get(g.start) ?? 0) + largest + second
     if total > available { fail Fault { message: "call and interrupt stack may exceed $available bytes of internal RAM" } }
 }
 
