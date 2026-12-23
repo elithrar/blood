@@ -1,0 +1,159 @@
+namespace blood.mcs51;
+
+priv fn vectors(tree: blood.Surface, mut g: Generator) fails { Fault } {
+    let start = if g.layout.explicit { "reset" } else { "main" }
+    if !g.functions.contains(start) { fail Fault { message: "missing '$start' entry function" } }
+    g.line = 0
+    transfer(mut g, .Jump, start)
+    if g.layout.explicit {
+        for item in tree.items {
+            let addr = vector(item.name)
+            if addr != 0 && item.kind is .Fn { .. } && (address(g, item.name) ?? 0) != addr {
+                fail Fault { message: "explicit interrupt ${item.name} needs AT_${item.name} = 0x${hex(addr, 2)}" }
+            }
+        }
+        return
+    }
+    for name in ["on_int0", "on_timer0", "on_int1", "on_timer1", "on_serial", "on_timer2"] {
+        if vector(name) == 0x2b && g.layout.model == 8051 { continue }
+        origin(mut g, vector(name))
+        if g.functions.contains(name) { transfer(mut g, .Jump, name) }
+        else { emit(mut g, [0x32]) }
+    }
+    origin(mut g, if g.layout.model == 8051 { 0x2b } else { 0x33 })
+    mark(mut g, ".startup")
+    emit(mut g, [0x75, 0x81, g.layout.stack])
+    transfer(mut g, .Jump, "main")
+    g.parts[0].target = ".startup"
+}
+
+priv fn routine(tree: blood.Surface, mut g: Generator, item: blood.SurfaceItem) fails { Fault } {
+    let .Fn { params, body, .. } = item.kind else { return }
+    let entry = g.functions.get_cloned(item.name) ?? fail problem(g, "function has no frame")
+    g.line = line_of(g, item.span.lo)
+    g.owner = item.name.clone()
+    g.wrap = false
+    for attr in item.attrs {
+        if attr.path == "overflow" && attr.args.len() == 1 {
+            g.wrap = source_path(tree, attr.args[0].value)? == "wrap"
+        }
+    }
+    let placement = address(g, item.name)
+    if g.layout.explicit && g.parts.len() > 1 {
+        let prev = g.parts.len() - 1
+        if g.parts[prev].kind is .Jump && g.parts[prev].target == item.name {
+            if placement is .Some(at) {
+                // With fixed origins, only remove the tail jump when its
+                // own PC equals the following function's linked address.
+                g.parts[prev].adjacent_origin = .Some(at)
+            } else {
+                let _ = g.parts.pop() ?? fail problem(g, "missing preceding jump")
+            }
+        }
+    }
+    if placement is .Some(at) { origin(mut g, at) }
+    mark(mut g, item.name)
+    g.locals.clear()
+    g.next = g.low
+    let j: u64 = 0
+    for param in params {
+        if param.name == entry.device { continue }
+        g.locals.insert(param.name.clone(), entry.params[j])
+        j += 1
+    }
+    if !g.layout.explicit && entry.vector != 0 {
+        for addr in [0xd0u64, 0xe0, 0xf0, 0x82, 0x83] { emit(mut g, [0xc0, addr]) }
+    }
+    let terminal = statement(tree, mut g, body, true)?
+    if !terminal { finish(mut g) }
+    g.low = g.high
+}
+
+priv fn check_frame(g: Generator, name: str, mut path: Set<str>, mut depth: Map<str, u64>) -> u64 fails { Fault } {
+    if depth.lookup(name) is .Some(bytes) { return bytes }
+    if path.contains(name) { fail Fault { message: "recursive call to $name would reuse a static frame" } }
+    path.insert(name.clone())
+    let needed: u64 = 0
+    if g.edges.lookup(name) is .Some(calls) {
+        for callee in calls {
+            needed = std.num.max(needed, 2 + check_frame(g, callee, mut path, mut depth)?)
+        }
+    }
+    let _ = path.remove(name)
+    depth.insert(name.clone(), needed)
+    needed
+}
+
+/// Calls within a domain are serialized. Between the foreground and
+/// interrupts (or between priorities) live arguments must never alias.
+priv fn ownership(g: Generator, name: str, domain: str, mut owners: Map<str, str>, mut seen: Set<str>) fails { Fault } {
+    if seen.contains(name) { return }
+    seen.insert(name.clone())
+    if g.framed.contains(name) {
+        if owners.lookup(name) is .Some(prior) && prior != domain {
+            fail Fault { message: "static frame of '$name' shared by '$prior' and '$domain' across an interrupt" }
+        }
+        owners.insert(name.clone(), domain.clone())
+    }
+    if g.edges.lookup(name) is .Some(calls) {
+        for target in calls { ownership(g, target, domain, mut owners, mut seen)? }
+    }
+}
+
+priv fn check_frames(tree: blood.Surface, g: Generator) fails { Fault } {
+    let path = Set.new<str>()
+    let depth = Map.new<str, u64>()
+    let owners = Map.new<str, str>()
+    let largest: u64 = 0
+    let second: u64 = 0
+    for item in tree.items {
+        if !(item.kind is .Fn { .. }) { continue }
+        let bytes = check_frame(g, item.name, mut path, mut depth)?
+        if vector(item.name) != 0 || item.name == "reset" || item.name == "main" {
+            let seen = Set.new<str>()
+            ownership(g, item.name, item.name, mut owners, mut seen)?
+        }
+        if vector(item.name) != 0 {
+            let saving = 7 + bytes
+            second = std.num.max(second, std.num.min(largest, saving))
+            largest = std.num.max(largest, saving)
+        }
+    }
+    if g.layout.explicit {
+        // An explicit unit can use every IRAM byte as long as it doesn't
+        // also request static frames in that same range.
+        if g.high > g.layout.scratch {
+            for key in g.fields.keys_view() {
+                let v = g.fields.get(key) ?? fail problem(g, "missing hardware binding")
+                if v.addr < g.high && v.addr + v.width > g.layout.scratch {
+                    fail Fault { message: "'$key' aliases static RAM. Adjust MCS51_SCRATCH and MCS51_STACK" }
+                }
+            }
+        }
+        return
+    }
+    let available: u64 = if g.layout.model == 8052 { 256 } else { 128 }
+    let total = g.layout.stack + 1 + (depth.get("main") ?? 0) + largest + second
+    if total > available { fail Fault { message: "call and interrupt stack may exceed $available bytes of internal RAM" } }
+}
+
+/// Compile a self-contained source file which has passed normal Blood checking.
+/// Language-level validation belongs to the driver, target restrictions here.
+pub fn compile(source: str) -> Image fails { Fault } {
+    let tree = blood.parse(source) ?? fail Fault { message: "could not parse the target unit" }
+    let g = Generator {}
+    for i in 0..source.len {
+        if source.byte(i) == 10 { g.starts.push(i + 1) }
+    }
+    configure(tree, mut g)?
+    declare(tree, mut g)?
+    vectors(tree, mut g)?
+    for item in tree.items { routine(tree, mut g, item)? }
+    check_frames(tree, g)?
+    if g.trap {
+        mark(mut g, ".trap")
+        transfer(mut g, .Jump, ".trap")
+    }
+    tables(tree, mut g)?
+    link(mut g.parts, g.layout)?
+}

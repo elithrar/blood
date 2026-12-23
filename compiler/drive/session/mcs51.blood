@@ -1,0 +1,22 @@
+/// MCS-51 has its own object layout, branch relaxation and reset vector.
+/// Reuse the session's normal frontend acceptance before generating any bytes.
+namespace blood.drive;
+
+priv fn mcs51_output(entry: str, out: str, source: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.sys.Fs } {
+    let current = std.sys.Fs.read_text(entry) ?? return cli_usage_refusal("cannot read $entry", fmt)
+    if current != source { return cli_usage_refusal("$entry changed during checking, rebuild it", fmt) }
+    let image = try { blood.mcs51.compile(source)? } catch {
+        blood.mcs51.Fault { message } => return cli_usage_refusal("mcs51: $message", fmt)
+    }
+    let bytes = if out.ends_with(".hex") || out.ends_with(".ihx") {
+        std.bytes.of_str(blood.mcs51.intel_hex(image.rom))
+    } else { image.rom.clone() }
+    std.sys.Fs.write_atomic("$out.map", std.bytes.of_str(image.listing)) ?? return cli_usage_refusal("cannot write $out.map", fmt)
+    std.sys.Fs.write_atomic(out, bytes) ?? return cli_usage_refusal("cannot write $out", fmt)
+    let text = if fmt is .Json {
+        "${blood.drive_core.json_obj([("ok", "true"), ("target", blood.drive_core.json_str("mcs51")), ("out", blood.drive_core.json_str(out)), ("code", "${image.code_bytes}"), ("data", "${image.data_bytes}")])}\n"
+    } else {
+        "ok: built $entry -> $out (mcs51, ${image.code_bytes} code + ${image.data_bytes} data, ${image.rom.len()} ROM bytes)\n"
+    }
+    blood.diag.Rendered { text, code: 0u8 }
+}

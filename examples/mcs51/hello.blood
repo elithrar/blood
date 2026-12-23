@@ -1,0 +1,39 @@
+namespace hello;
+
+pub const MESSAGE: str = "Hello, world!\r\n"
+
+// A classic 8051 UART at 9,600 baud with an 11.0592 MHz crystal.
+pub fn main(mut hw: Device) {
+    hw.timer_mode = 0x20
+    hw.reload = 0xfd
+    hw.counter = hw.reload
+    hw.serial_mode = 0x50
+    hw.running = true
+
+    let i: u8 = 0
+    while i < MESSAGE.len.to_u8() {
+        hw.transmit = MESSAGE.byte(i.to_u64())
+        while !hw.sent {}
+        hw.sent = false
+        i += 1
+    }
+}
+
+pub struct Device {
+    pub timer_mode: u8
+    pub reload: u8
+    pub counter: u8
+    pub serial_mode: u8
+    pub running: bool
+    pub transmit: u8
+    pub sent: bool
+}
+
+pub const MCS51_ROM_SIZE: u32 = 4096
+pub const SFR_timer_mode: u8 = 0x89
+pub const SFR_reload: u8 = 0x8d
+pub const SFR_counter: u8 = 0x8b
+pub const SFR_serial_mode: u8 = 0x98
+pub const BIT_running: u8 = 0x8e
+pub const SFR_transmit: u8 = 0x99
+pub const BIT_sent: u8 = 0x99

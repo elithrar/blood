@@ -1,0 +1,132 @@
+/// Instruction selection for register banks, direct data, bit memory and @Ri.
+namespace blood.mcs51;
+
+priv fn bit(addr: u64) -> bool { addr >= BIT && addr < BIT + 256 }
+priv fn bank(addr: u64) -> bool { addr >= REG && addr < REG + 8 }
+priv fn indirect(addr: u64) -> bool { addr == INDIRECT || addr == INDIRECT + 1 }
+
+priv fn carry(mut g: Generator, src: u64) fails { Fault } {
+    if src == CY { return }
+    if src >= IMM {
+        if src == IMM { emit(mut g, [0xc3]) } else { emit(mut g, [0xd3]) }
+    } else if bit(src) {
+        emit(mut g, [0xa2, src - BIT])
+    } else {
+        // A nonzero byte converts to one, including values with bit zero clear.
+        load(mut g, src)?
+        emit(mut g, [0x24, 0xff])
+    }
+}
+
+priv fn load(mut g: Generator, src: u64) fails { Fault } {
+    if src == ACC { return }
+    if src >= IMM {
+        if src == IMM { emit(mut g, [0xe4]) } else { emit(mut g, [0x74, src - IMM]) }
+    } else if bank(src) { emit(mut g, [0xe8 + src - REG]) }
+    else if indirect(src) { emit(mut g, [0xe6 + src - INDIRECT]) }
+    else if src < 256 { emit(mut g, [0xe5, src]) }
+    else if bit(src) {
+        carry(mut g, src)?
+        emit(mut g, [0xe4])
+        emit(mut g, [0x33])
+    } else { fail problem(g, "cannot load this address into the accumulator") }
+}
+
+priv fn store(mut g: Generator, dst: u64) fails { Fault } {
+    if dst == ACC { return }
+    if dst < 256 { emit(mut g, [0xf5, dst]) }
+    else if bank(dst) { emit(mut g, [0xf8 + dst - REG]) }
+    else if indirect(dst) { emit(mut g, [0xf6 + dst - INDIRECT]) }
+    else if bit(dst) {
+        carry(mut g, ACC)?
+        if dst != CY { emit(mut g, [0x92, dst - BIT]) }
+    } else { fail problem(g, "destination is read-only") }
+}
+
+priv fn move_byte(mut g: Generator, dst: u64, src: u64) fails { Fault } {
+    if dst == src { return }
+    if dst == ACC { load(mut g, src)?; return }
+    if bit(dst) {
+        if dst != CY && src >= IMM {
+            if src == IMM { emit(mut g, [0xc2, dst - BIT]) } else { emit(mut g, [0xd2, dst - BIT]) }
+        } else {
+            carry(mut g, src)?
+            if dst != CY { emit(mut g, [0x92, dst - BIT]) }
+        }
+    } else if src == ACC { store(mut g, dst)? }
+    else if dst < 256 && src >= IMM { emit(mut g, [0x75, dst, src - IMM]) }
+    else if dst < 256 && src < 256 { emit(mut g, [0x85, src, dst]) }
+    else if dst < 256 && bank(src) { emit(mut g, [0x88 + src - REG, dst]) }
+    else if dst < 256 && indirect(src) { emit(mut g, [0x86 + src - INDIRECT, dst]) }
+    else if bank(dst) && src >= IMM { emit(mut g, [0x78 + dst - REG, src - IMM]) }
+    else if bank(dst) && src < 256 { emit(mut g, [0xa8 + dst - REG, src]) }
+    else if indirect(dst) && src >= IMM { emit(mut g, [0x76 + dst - INDIRECT, src - IMM]) }
+    else if indirect(dst) && src < 256 { emit(mut g, [0xa6 + dst - INDIRECT, src]) }
+    else { load(mut g, src)?; store(mut g, dst)? }
+}
+
+priv fn assign(mut g: Generator, dst: Value, src: Value) fails { Fault } {
+    if dst.addr == DPL && dst.width == 2 && src.addr >= IMM {
+        let n = src.addr - IMM
+        emit(mut g, [0x90, (n >> 8) & 255, n & 255])
+    } else if dst.addr > src.addr && dst.addr < src.addr + src.width {
+        // Mapped fields may use overlapping byte and word views.
+        for j in 0..dst.width {
+            let i = dst.width - 1 - j
+            move_byte(mut g, dst.addr + i, byte_at(src, i))?
+        }
+    } else {
+        for i in 0..dst.width { move_byte(mut g, dst.addr + i, byte_at(src, i))? }
+    }
+}
+
+priv fn inc_dec(mut g: Generator, dst: Value, add: bool) fails { Fault } {
+    if dst.width == 2 && dst.addr == DPL && add { emit(mut g, [0xa3]); return }
+    let offset: u64 = if add { 0 } else { 16 }
+    let addr = dst.addr
+    if addr == ACC { emit(mut g, [0x04 + offset]) }
+    else if addr < 256 { emit(mut g, [0x05 + offset, addr]) }
+    else if bank(addr) { emit(mut g, [0x08 + offset + addr - REG]) }
+    else if indirect(addr) { emit(mut g, [0x06 + offset + addr - INDIRECT]) }
+    else { fail problem(g, "invalid increment or decrement") }
+}
+
+/// ADD, ADDC, ORL, ANL, XRL and SUBB share this operand encoding.
+priv fn alu(mut g: Generator, op: u64, src: u64) fails { Fault } {
+    if src >= IMM { emit(mut g, [op, src - IMM]) }
+    else if src < 256 { emit(mut g, [op + 1, src]) }
+    else if bank(src) { emit(mut g, [op + 4 + src - REG]) }
+    else if indirect(src) { emit(mut g, [op + 2 + src - INDIRECT]) }
+    else { fail problem(g, "invalid arithmetic operand") }
+}
+
+priv fn invert(mut g: Generator, dst: Value, src: Value) fails { Fault } {
+    if dst.addr == src.addr && bit(dst.addr) {
+        if dst.addr == CY { emit(mut g, [0xb3]) } else { emit(mut g, [0xb2, dst.addr - BIT]) }
+        return
+    }
+    for i in 0..dst.width {
+        load(mut g, byte_at(src, i))?
+        emit(mut g, [0xf4])
+        store(mut g, dst.addr + i)?
+    }
+}
+
+priv fn copy_value(mut g: Generator, v: Value) -> Value fails { Fault } {
+    if v.addr >= IMM { return v }
+    let local = allocate(mut g, v.width)?
+    assign(mut g, local, v)?
+    local
+}
+
+priv fn shift_once(mut g: Generator, dst: Value, left: bool) fails { Fault } {
+    if !left { emit(mut g, [0xc3]) }
+    for i in 0..dst.width {
+        let addr = if left { dst.addr + i } else { dst.addr + dst.width - 1 - i }
+        load(mut g, addr)?
+        if !left { emit(mut g, [0x13]) }
+        else if i == 0 { emit(mut g, [0x25, ACC]) }
+        else { emit(mut g, [0x33]) }
+        store(mut g, addr)?
+    }
+}

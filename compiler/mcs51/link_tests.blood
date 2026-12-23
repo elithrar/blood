@@ -1,0 +1,16 @@
+namespace blood.mcs51;
+
+test "MCS-51 page of the following instruction selects the call bank" {
+    let p = Part { kind: .Call, pc: 0x7fe }
+    let layout = Layout {}
+    let bytes = encode(p, 0x806, layout)
+    assert bytes[0] == 0x11
+    assert bytes[1] == 6
+    assert same_page(0x800, 0x806)
+    assert !same_page(0x7ff, 0x806)
+}
+
+test "MCS-51 Intel HEX carries record lengths and checksums" {
+    let bytes: Vec<u8> = [2, 0x10, 0]
+    assert intel_hex(bytes) == ":03000000021000EB\n:00000001FF\n"
+}

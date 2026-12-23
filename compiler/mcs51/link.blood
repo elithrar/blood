@@ -1,0 +1,223 @@
+/// Absolute linker for the 16-bit MCS-51 code bus. Code, vectors and immutable
+/// data share one address space. Direct RAM and bit addresses never enter it.
+namespace blood.mcs51;
+
+pub struct Fault { pub message: str }
+
+pub struct Image {
+    pub rom: Vec<u8>
+    pub listing: str
+    pub code_bytes: u64
+    pub data_bytes: u64
+}
+
+@derive(Copy)
+priv enum Kind { Bytes, Label, Origin, Jump, Call, Branch, Table, Address }
+
+priv struct Part {
+    priv kind: Kind
+    priv data: Vec<u64> = []
+    priv target: str = ""
+    priv offset: u64 = 0
+    priv adjacent_origin: Option<u64> = .None
+    priv line: u64 = 0
+    priv pc: u64 = 0
+    priv long: bool = false
+}
+
+priv struct Layout {
+    priv size: u64 = 65536
+    priv stack: u64 = 0x5f
+    priv scratch: u64 = 0x30
+    priv model: u64 = 8051
+    priv explicit: bool = false
+    priv big_endian: bool = false
+    priv table_cursor: Option<u64> = .None
+    priv extra_sfr: Set<u64> = Set.new()
+    priv wide: Set<u64> = Set.new()
+    priv relative: Set<u64> = Set.new()
+}
+
+priv fn hex(n: u64, digits: u64) -> str {
+    let alphabet = "0123456789ABCDEF"
+    let out = ""
+    for i in 0..digits {
+        let nibble = (n >> (4 * (digits - 1 - i))) & 15
+        out.push(alphabet[nibble..nibble + 1])
+    }
+    out
+}
+
+priv fn length(p: Part) -> u64 {
+    if p.adjacent_origin is .Some(at) && p.pc == at { return 0 }
+    match p.kind {
+        .Label | .Origin => 0
+        .Jump | .Call => if p.long { 3 } else { 2 }
+        .Branch => p.data.len() + if p.long { 6 } else { 1 }
+        .Address => 3
+        .Bytes | .Table => p.data.len()
+    }
+}
+
+priv fn same_page(next: u64, to: u64) -> bool { (next & 0xf800) == (to & 0xf800) }
+
+priv fn reachable(next: u64, to: u64) -> bool { next <= to + 128 && to <= next + 127 }
+
+priv fn relax(mut parts: Vec<Part>, layout: Layout) -> Map<str, u64> fails { Fault } {
+    // A short branch that no longer reaches can only grow. Fixed origins
+    // may move a later target backwards, so settle addresses before writing.
+    let labels = Map.new<str, u64>()
+    let changed = true
+    while changed {
+        changed = false
+        labels.clear()
+        let pc: u64 = 0
+        for p in mut parts {
+            if p.kind is .Origin { pc = p.data[0] }
+            if p.kind is .Label {
+                if labels.contains(p.target) { fail Fault { message: "duplicate label ${p.target}" } }
+                labels.insert(p.target.clone(), pc)
+            }
+            if layout.wide.contains(pc) {
+                if p.kind is .Jump | .Call { p.long = true }
+                if p.kind is .Bytes && p.data.len() == 1 && p.data[0] == 0xe4 {
+                    p.data = [0x74, 0]
+                }
+            }
+            p.pc = pc
+            pc += length(p)
+        }
+        for p in mut parts {
+            if p.long || p.target.is_empty() || p.kind is .Label { continue }
+            let to = labels.get(p.target) ?? fail Fault { message: "unresolved label ${p.target}" }
+            let next = p.pc + length(p)
+            let fits = match p.kind {
+                .Jump => same_page(next, to) || reachable(next, to)
+                .Call => same_page(next, to)
+                .Branch => reachable(next, to)
+                _ => true
+            }
+            if !fits {
+                p.long = true
+                changed = true
+            }
+        }
+    }
+    labels
+}
+
+priv fn encode(p: Part, to: u64, layout: Layout) -> Vec<u64> {
+    match p.kind {
+        .Origin | .Label => []
+        .Table | .Bytes => p.data.clone()
+        .Address => [0x90, to >> 8, to & 255]
+        .Call | .Jump => {
+            let call = p.kind is .Call
+            if p.long {
+                let op: u64 = if call { 0x12 } else { 0x02 }
+                return [op, to >> 8, to & 255]
+            }
+            let next = p.pc + 2
+            if !call && reachable(next, to) && (!layout.explicit || layout.relative.contains(p.pc) || !same_page(next, to)) {
+                return [0x80, (to + 65536 - next) & 255]
+            }
+            let op: u64 = if call { 0x11 } else { 0x01 }
+            [op | ((to >> 3) & 0xe0), to & 255]
+        }
+        .Branch => {
+            let bytes = p.data.clone()
+            if p.long {
+                // Preserve side effects of bit-test-and-clear, compare and
+                // decrement branches by branching around a skip and LJMP.
+                bytes.push(2)
+                bytes.push(0x80)
+                bytes.push(3)
+                bytes.push(0x02)
+                bytes.push(to >> 8)
+                bytes.push(to & 255)
+            } else {
+                bytes.push((to + 65536 - (p.pc + length(p))) & 255)
+            }
+            bytes
+        }
+    }
+}
+
+priv fn link(mut parts: Vec<Part>, layout: Layout) -> Image fails { Fault } {
+    if layout.size < 48 || layout.size > 65536 { fail Fault { message: "invalid code capacity" } }
+    let labels = relax(mut parts, layout)?
+    let rom: Vec<u8> = []
+    let used: Vec<bool> = []
+    for _ in 0..layout.size {
+        rom.push(255)
+        used.push(false)
+    }
+    let report = "MCS51 model=${layout.model} capacity=${layout.size}\n"
+    let code: u64 = 0
+    let data: u64 = 0
+    let owner = "reset"
+    for p in parts {
+        if p.kind is .Origin { continue }
+        if p.kind is .Label {
+            if !p.target.starts_with(".") {
+                owner = p.target.clone()
+                report.push("${hex(p.pc, 4)}  $owner\n")
+            }
+            continue
+        }
+        if length(p) == 0 { continue }
+        let to: u64 = if p.target.is_empty() { 0 } else { (labels.get(p.target) ?? fail Fault { message: "missing target" }) + p.offset }
+        if to >= layout.size { fail Fault { message: "$owner refers outside the ROM" } }
+        let bytes = encode(p, to, layout)
+        let pc = p.pc
+        let table = p.kind is .Table
+        report.push("  ${hex(pc, 4)}  ")
+        for byte in bytes {
+            // A relaxed conditional is a branch, a skip and a long jump.
+            // The debugger needs a separate PC for each of the three.
+            if p.kind is .Branch && p.long &&
+                (pc == p.pc + p.data.len() + 1 || pc == p.pc + p.data.len() + 3) {
+                report.push("line ${p.line}\n  ${hex(pc, 4)}  ")
+            }
+            if pc >= layout.size { fail Fault { message: "$owner exceeds the ${layout.size}-byte ROM" } }
+            if used[pc] { fail Fault { message: "ROM overlap at 0x${hex(pc, 4)} in $owner, line ${p.line}" } }
+            if byte > 255 { fail Fault { message: "bad operand $byte in $owner, line ${p.line}" } }
+            used[pc] = true
+            rom[pc] = byte.to_u8()
+            if !table { report.push("${hex(byte, 2)} ") }
+            pc += 1
+        }
+        if table {
+            data += bytes.len()
+            report.push("data ${bytes.len()} bytes ")
+        } else {
+            code += bytes.len()
+            if !p.target.is_empty() { report.push("-> ${p.target} ") }
+        }
+        report.push("line ${p.line}\n")
+    }
+    if !used[0] { fail Fault { message: "no reset vector" } }
+    report.push("code=$code data=$data fill=${layout.size - code - data}\n")
+    Image { rom: move rom, listing: move report, code_bytes: code, data_bytes: data }
+}
+
+/// Emit 16-byte Intel HEX records, including erased bytes, so the .bin and
+/// .ihx images have exactly the same contents in a non-blank simulator.
+pub fn intel_hex(rom: [u8]) -> str {
+    let text = ""
+    let start: u64 = 0
+    while start < rom.len() {
+        let count = std.num.min(16, rom.len() - start)
+        let sum = count + (start >> 8) + (start & 255)
+        text.push(":${hex(count, 2)}${hex(start, 4)}00")
+        for j in 0..count {
+            let value = rom[start + j].to_u64()
+            sum += value
+            text.push(hex(value, 2))
+        }
+        text.push("${hex((256 - (sum & 255)) & 255, 2)}\n")
+        start += count
+    }
+    text.push(":00000001FF\n")
+    text
+}
