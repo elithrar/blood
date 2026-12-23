@@ -141,6 +141,8 @@ test "MCS-51 bounds check and lookup consume the same port sample" {
     assert image.listing.contains("85 90 30 line 8")
     assert !image.listing.contains("E5 90 line 8")
     assert image.listing.contains("85 99 99 line 9")
+    let stable = compile("namespace io;\npub const MCS51_ROM_SIZE: u32 = 256\npub const DATA: [u8; 2] = [1,2]\npub struct Device { pub serial: u8 }\npub const SFR_serial: u8 = 0x99\npub fn main(mut hw: Device) { let i: u8 = 1\n hw.serial = DATA[i.to_u64()] }")?
+    assert !stable.listing.contains("85 30 31")
 }
 
 test "MCS-51 carries the enclosing integer width through nested expressions" {
