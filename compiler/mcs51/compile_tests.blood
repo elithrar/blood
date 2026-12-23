@@ -76,6 +76,48 @@ test "MCS-51 manages word and double-word arithmetic and widening" {
     assert image.listing.contains("-> scale")
     assert image.listing.contains("-> .trap")
     assert image.listing.contains("A4 line")
+    assert image.listing.contains("  84 line 7")
+    assert image.listing.contains(" 18 line 7")
+}
+
+test "MCS-51 divides the high byte and keeps a ninth remainder bit" {
+    let source = "namespace math;\npub const MCS51_ROM_SIZE: u32 = 256\npub const IRAM_n: u8 = 0x20\npub const SFR_d: u8 = 0x90\npub struct Device { pub n: u16, pub d: u8 }\npub fn main(mut hw: Device) {\n hw.n = hw.n / hw.d.to_u16()\n hw.n = hw.n % 197u16\n}"
+    let image = compile(source)?
+    assert image.listing.contains("-> .trap line 7")
+    assert image.listing.contains("  84 line 7")
+    assert image.listing.contains(" 08 line 7")
+    assert image.listing.contains("  C5 ")
+    assert image.listing.contains("  B5 ")
+    assert image.listing.contains("  84 line 8")
+    // With 197 the shifted remainder can exceed 255. Skip the comparison
+    // on carry, then clear it before subtracting exactly 197.
+    assert image.listing.contains("  40 05 ->")
+    assert image.listing.contains("  B4 C5 00 line 8")
+    assert image.listing.contains("  C3 line 8")
+    assert image.listing.contains("  94 C5 line 8")
+    assert image.listing.count("-> .trap") == 2 // One zero check and the trap loop.
+}
+
+test "MCS-51 elides the ninth bit test up to a divisor of 128" {
+    let source = "namespace math;\npub const MCS51_ROM_SIZE: u32 = 256\npub const D: u32 = 128\npub const IRAM_n: u8 = 0x20\npub struct Device { pub n: u32 }\npub fn main(mut hw: Device) { hw.n = hw.n % D }"
+    let image = compile(source)?
+    assert image.listing.contains("  84 line 6")
+    assert image.listing.contains("  B4 80 00 line 6")
+    assert image.listing.count("  40 ") == 1
+    assert !image.listing.contains("  C3 line 6")
+    assert !image.listing.contains("-> .trap")
+}
+
+test "MCS-51 guards a dynamic wide divisor and never divides by its low byte alone" {
+    let source = "namespace math;\npub const MCS51_ROM_SIZE: u32 = 512\npub const IRAM_n: u8 = 0x20\npub const IRAM_d: u8 = 0x24\npub struct Device { pub n: u32, pub d: u32 }\n@overflow(wrap)\npub fn main(mut hw: Device) {\n hw.n = hw.n % hw.d\n hw.n = hw.n / 256u32\n}"
+    let image = compile(source)?
+    assert image.listing.contains("  70 ")
+    assert image.listing.contains("-> .trap line 8")
+    assert image.listing.contains("  84 line 8")
+    assert !image.listing.contains("  84 line 9")
+    assert image.listing.count("-> .trap") == 2
+    assert image.listing.contains(" 18 line 9")
+    assert rejected("namespace math;\npub fn main() { let n: u16 = 500u16 / 0u16 }", "division by zero")
 }
 
 test "MCS-51 wide division leaves space for a checked word lookup" {

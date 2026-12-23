@@ -45,11 +45,20 @@ priv fn source_path_or_empty(tree: blood.Surface, id: blood.SurfaceExprId) -> st
     ""
 }
 
-priv fn operands(tree: blood.Surface, mut g: Generator, lhs: blood.SurfaceExprId, rhs: blood.SurfaceExprId, width: u64, shift_count: bool) -> (Value, Value) fails { Fault } {
+priv fn operands(tree: blood.Surface, mut g: Generator, lhs: blood.SurfaceExprId, rhs: blood.SurfaceExprId, width: u64, op: std.meta.BinOp) -> (Value, Value) fails { Fault } {
     let a = value_in(tree, mut g, lhs, width)?
-    if simple(tree, g, rhs)? is .Some(b) { return (a, b) }
+    let right = rhs
+    let size = if op is .Shl | .Shr { 0 } else { width }
+    // A zero-extended byte divisor still fits in B. Evaluate its source
+    // once at its own width, including any checked arithmetic or narrowing.
+    if (op is .Div | .Rem) && tree.exprs[rhs.index()].kind is .DotCall { recv, member, args, .. } &&
+        args.is_empty() && (member == "to_u16" || member == "to_u32") && width_of(tree, g, recv)? == 1 {
+        right = recv
+        size = 1
+    }
+    if simple(tree, g, right)? is .Some(b) { return (a, b) }
     let saved = copy_value(mut g, a)?
-    let b = value_in(tree, mut g, rhs, if shift_count { 0 } else { width })?
+    let b = value_in(tree, mut g, right, size)?
     (saved, b)
 }
 
@@ -120,7 +129,7 @@ priv fn evaluate(tree: blood.Surface, mut g: Generator, dst: Value, id: blood.Su
                 assign(mut g, dst, immediate(1, 1))?
                 mark(mut g, done)
             } else {
-                let (a, b) = operands(tree, mut g, lhs, rhs, dst.width, op is .Shl | .Shr)?
+                let (a, b) = operands(tree, mut g, lhs, rhs, dst.width, op)?
                 arithmetic(mut g, dst, op, a, b)?
             }
         }

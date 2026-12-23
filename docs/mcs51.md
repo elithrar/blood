@@ -76,6 +76,13 @@ Checked overflow, invalid shifts, bounds failures and divide by zero enter
 a local trap loop. `@overflow(wrap)` selects modular arithmetic and masked
 shift counts. Division by zero still traps.
 
+Use ordinary `/` and `%` for unsigned division. With a nonzero byte divisor,
+`DIV AB` handles the high byte and supplies the remainder for the remaining
+8 bits of a `u16` or 24 bits of a `u32`. For example, `total / count.to_u32()`
+keeps the remainder in a register when `count` is a `u8`. The same applies to
+constants from 1 through 255. A wider variable gets a runtime check. At 256
+or above, the top quotient byte is zero and the loop uses the full divisor.
+
 Named `[u8; N]` and `[u16; N]` array literals live in flash. Index them with
 `samples[i.to_u64()]` for a byte or word index. A literal `const` string is
 stored as UTF-8 bytes without a trailing NUL. Read it with `MESSAGE.byte(i.to_u64())`
