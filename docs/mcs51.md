@@ -83,6 +83,12 @@ keeps the remainder in a register when `count` is a `u8`. The same applies to
 constants from 1 through 255. A wider variable gets a runtime check. At 256
 or above, the top quotient byte is zero and the loop uses the full divisor.
 
+For adjacent byte assignments such as `hw.q = hw.n / hw.d` followed by
+`hw.r = hw.n % hw.d`, one `DIV AB` supplies both results. This applies to
+unchanged inputs in ordinary RAM and byte constants. Port and special
+register reads stay separate, as do assignments that overwrite an input
+before the remainder expression.
+
 Named `[u8; N]` and `[u16; N]` array literals live in flash. Index them with
 `samples[i.to_u64()]` for a byte or word index. A literal `const` string is
 stored as UTF-8 bytes without a trailing NUL. Read it with `MESSAGE.byte(i.to_u64())`

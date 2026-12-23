@@ -54,9 +54,44 @@ priv fn divide_byte(mut g: Generator, high: u64, divisor: u64) fails { Fault } {
         load(mut g, divisor)?
         trap_if(mut g, [0x60])
         store(mut g, BREG)?
-    } else { move_byte(mut g, BREG, divisor)? }
-    load(mut g, high)?
+        load(mut g, high)?
+    } else {
+        load(mut g, high)?
+        move_byte(mut g, BREG, divisor)?
+    }
     emit(mut g, [0x84])
+}
+
+/// DIV AB produces both results. Match adjacent assignments before allocating
+/// temporaries so the quotient and remainder can go straight to their slots.
+priv fn divide_pair(tree: blood.Surface, mut g: Generator, first: blood.SurfaceExprId, second: blood.SurfaceExprId) -> bool fails { Fault } {
+    let .Assign { place: dst, value: quotient } = tree.exprs[first.index()].kind else { return false }
+    let .Binary { op: .Div, lhs, rhs } = tree.exprs[quotient.index()].kind else { return false }
+    let .Assign { place: other, value: remainder } = tree.exprs[second.index()].kind else { return false }
+    let .Binary { op: .Rem, lhs: num, rhs: den } = tree.exprs[remainder.index()].kind else { return false }
+    let .Some(a) = simple(tree, g, lhs)? else { return false }
+    let .Some(b) = simple(tree, g, rhs)? else { return false }
+    let .Some(x) = simple(tree, g, num)? else { return false }
+    let .Some(y) = simple(tree, g, den)? else { return false }
+    if a.addr != x.addr || b.addr != y.addr { return false }
+    // Reads of ports and special registers must stay distinct. Direct RAM
+    // below 20h can alias any of the four register banks.
+    for v in [a, b, x, y] {
+        if v.width != 1 || (v.addr < IMM && (v.addr < 0x20 || v.addr >= 0x80)) { return false }
+    }
+    let q = place(tree, g, dst)?
+    let r = place(tree, g, other)?
+    for v in [q, r] {
+        if v.width != 1 || !(bank(v.addr) || (v.addr >= 0x20 && v.addr < 0x80)) { return false }
+    }
+    if q.addr == a.addr || q.addr == b.addr || q.addr == r.addr { return false }
+    g.line = line_of(g, tree.exprs[first.index()].span.lo)
+    divide_byte(mut g, a.addr, b.addr)?
+    store(mut g, q.addr)?
+    g.line = line_of(g, tree.exprs[second.index()].span.lo)
+    move_byte(mut g, r.addr, BREG)?
+    if bank(q.addr) { g.acc_copy = .Some((q.addr, g.parts.len())) }
+    true
 }
 
 /// Start with the most significant dividend byte. A holds the quotient

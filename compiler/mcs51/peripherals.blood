@@ -73,6 +73,12 @@ priv fn operation(tree: blood.Surface, mut g: Generator, member: str, args: [blo
             address = copy_value(mut g, address)?
         }
         let data = if read { unit() } else { value_in(tree, mut g, args[1].value, 1)? }
+        // MOV DPTR,#base preserves A. Reuse a register value already in A
+        // only if no instruction, label or control transfer intervened.
+        if member == "code_byte" && address.addr >= IMM && g.acc_copy is .Some((reg, end)) &&
+            data.addr == reg && g.parts.len() == end {
+            data = acc
+        }
         let opcode: u64 = if read { 0xe0 } else if member == "code_byte" { 0x93 } else { 0xf0 }
         if page {
             if !bank(address.addr) || address.addr > REG + 1 || !g.layout.explicit { fail problem(g, "external page access requires explicit R0 or R1") }
