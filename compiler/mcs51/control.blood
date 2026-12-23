@@ -18,6 +18,14 @@ priv fn compare(mut g: Generator, op: std.meta.BinOp, a: Value, b: Value, yes: b
         if b.addr == IMM { test_byte(mut g, a, unequal, to)?; return }
         if a.addr == IMM { test_byte(mut g, b, unequal, to)?; return }
         if a.width == 1 && b.width == 1 && !bit(a.addr) && !bit(b.addr) {
+            // CJNE can compare a register with a literal without destroying
+            // the selector. This also keeps the next test in a chain valid.
+            if unequal && ((a.addr == ACC && (b.addr < 256 || b.addr >= IMM)) ||
+                ((bank(a.addr) || indirect(a.addr)) && b.addr >= IMM)) {
+                let bytes = compare_bytes(g, a, b)?
+                branch(mut g, bytes, to)
+                return
+            }
             if b.addr == ACC { alu(mut g, 0x64, a.addr)? }
             else { load(mut g, a.addr)?; alu(mut g, 0x64, b.addr)? }
             test_byte(mut g, Value { addr: ACC }, unequal, to)?
@@ -37,6 +45,15 @@ priv fn compare(mut g: Generator, op: std.meta.BinOp, a: Value, b: Value, yes: b
     let reverse = op is .Gt | .Le
     let left = if reverse { b } else { a }
     let right = if reverse { a } else { b }
+    // Both paths of CJNE land on the carry test. CY holds the unsigned
+    // comparison and A retains its value for explicit register programs.
+    if g.layout.explicit && left.width == 1 && right.width == 1 &&
+        !bit(left.addr) && right.addr < 256 && right.addr != ACC {
+        load(mut g, left.addr)?
+        emit(mut g, [0xb5, right.addr, 0])
+        test_byte(mut g, Value { addr: CY }, (op is .Gt | .Lt) == yes, to)?
+        return
+    }
     if right.addr == ACC && left.addr != ACC { right = copy_value(mut g, right)? }
     emit(mut g, [0xc3])
     for i in 0..std.num.max(left.width, right.width) {

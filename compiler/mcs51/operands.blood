@@ -44,7 +44,9 @@ priv fn store(mut g: Generator, dst: u64) fails { Fault } {
 }
 
 priv fn move_byte(mut g: Generator, dst: u64, src: u64) fails { Fault } {
-    if dst == src { return }
+    // SFR reads and writes may have different effects at the same address
+    // (e.g. receive and transmit buffers share SBUF).
+    if dst == src && !(src >= 128 && src < 256 && src != ACC && src != DPL && src != DPL + 1 && src != BREG && src != 0xd0) { return }
     if dst == ACC { load(mut g, src)?; return }
     if bit(dst) {
         if dst != CY && src >= IMM {

@@ -126,3 +126,19 @@ test "MCS-51 constant strings retain escaped bytes in ROM without a terminator" 
     assert image.rom[259] == 10
     assert image.listing.contains("93 line 8")
 }
+
+test "MCS-51 compares register selectors in place and shifts a register pair" {
+    let source = "namespace io;\npub const MCS51_EXPLICIT: bool = true\npub const MCS51_ROM_SIZE: u32 = 256\npub struct Device { pub mode: u8, pub pair: u16, pub acc: u8 }\npub const REG_mode: u8 = 2\npub const REG_pair: u8 = 6\npub const SFR_acc: u8 = 0xe0\npub fn reset(mut hw: Device) {\n if hw.mode == 50 { hw.pair = hw.pair >> 2 }\n if hw.acc == 29 { return reset(mut hw) }\n}"
+    let image = compile(source)?
+    // CJNE R2,#50 skips both complete high-to-low shifts.
+    let expected: Vec<u8> = [0xba, 50, 14, 0xc3, 0xef, 0x13, 0xff, 0xee, 0x13, 0xfe, 0xc3, 0xef, 0x13, 0xff, 0xee, 0x13, 0xfe]
+    for i in 0..expected.len() { assert image.rom[2 + i] == expected[i] }
+}
+
+test "MCS-51 bounds check and lookup consume the same port sample" {
+    let source = "namespace io;\npub const MCS51_ROM_SIZE: u32 = 256\npub const DATA: [u8; 2] = [1,2]\npub struct Device { pub port: u8, pub serial: u8 }\npub const SFR_port: u8 = 0x90\npub const SFR_serial: u8 = 0x99\npub fn main(mut hw: Device) {\n hw.serial = DATA[hw.port.to_u64()]\n hw.serial = hw.serial\n}"
+    let image = compile(source)?
+    assert image.listing.contains("85 90 30 line 8")
+    assert !image.listing.contains("E5 90 line 8")
+    assert image.listing.contains("85 99 99 line 9")
+}

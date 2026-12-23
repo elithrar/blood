@@ -221,8 +221,11 @@ priv fn lookup(tree: blood.Surface, mut g: Generator, dst: Value, base: blood.Su
         return
     }
     if idx.addr >= IMM && idx.addr - IMM >= count { fail problem(g, "index out of bounds for $name") }
-    let saved = if idx.addr == ACC || idx.addr == DPL { copy_value(mut g, idx)? } else { idx }
-    if saved.addr < IMM && (saved.width > 1 || count < 256) {
+    // Check and index with the same sample. A peripheral or interrupt can
+    // change the source, and MOV DPTR overwrites both pointer bytes.
+    let checked = idx.addr < IMM && (idx.width > 1 || count < 256)
+    let saved = if checked || idx.addr == ACC || idx.addr == DPL || idx.addr == DPL + 1 { copy_value(mut g, idx)? } else { idx }
+    if checked {
         emit(mut g, [0xc3])
         for i in 0..2 {
             load(mut g, byte_at(saved, i))?
