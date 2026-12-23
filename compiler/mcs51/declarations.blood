@@ -28,8 +28,9 @@ priv fn declare(tree: blood.Surface, mut g: Generator) fails { Fault } {
                 if item.name != "Device" { fail problem(g, "only the Device address map can be a struct") }
                 declare_device(tree, mut g, fields)?
             }
-            .Service { .. } => {
+            .Service { members, .. } => {
                 if item.name != "MCS51" { fail problem(g, "only the MCS51 peripheral service is available") }
+                for member in members { check_service(tree, g, tree.members[member.index()])? }
             }
             .Const { .. } | .Test { .. } => {}
             .Fn { generics, params, ret, fails_row, needs_row, .. } => {

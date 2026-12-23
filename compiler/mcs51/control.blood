@@ -78,7 +78,8 @@ priv fn condition(tree: blood.Surface, mut g: Generator, id: blood.SurfaceExprId
                     mark(mut g, skip)
                 }
             } else if op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge {
-                let (a, b) = operands(tree, mut g, lhs, rhs)?
+                let width = std.num.max(width_of(tree, g, lhs)?, width_of(tree, g, rhs)?)
+                let (a, b) = operands(tree, mut g, lhs, rhs, width, false)?
                 compare(mut g, op, a, b, yes, to)?
             } else { fail problem(g, "expected a comparison or boolean expression") }
         }
@@ -139,7 +140,7 @@ priv fn empty_body(tree: blood.Surface, id: blood.SurfaceExprId) -> bool {
 }
 
 priv fn finish(mut g: Generator) {
-    if !g.layout.explicit && g.owner == "main" {
+    if !g.layout.explicit && g.owner == g.start {
         let halt = fresh(mut g)
         mark(mut g, halt)
         transfer(mut g, .Jump, halt)

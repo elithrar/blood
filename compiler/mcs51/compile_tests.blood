@@ -142,3 +142,24 @@ test "MCS-51 bounds check and lookup consume the same port sample" {
     assert !image.listing.contains("E5 90 line 8")
     assert image.listing.contains("85 99 99 line 9")
 }
+
+test "MCS-51 carries the enclosing integer width through nested expressions" {
+    let source = "namespace io;\npub const MCS51_ROM_SIZE: u32 = 512\npub struct Device { pub word: u16, pub wide: u32 }\npub const IRAM_word: u8 = 0x20\npub const IRAM_wide: u8 = 0x22\npub fn take(x: u16) -> u16 { x }\npub fn main(mut hw: Device) {\n hw.word = take(200 + 100)\n hw.wide = (1 << 16) + 7\n}"
+    let image = compile(source)?
+    // ADDC propagates 300's high byte instead of trapping at the first ADD.
+    assert image.listing.contains("34 00 line 8")
+    assert image.listing.contains("-> take line 8")
+    assert image.listing.contains("F5 25 line 9")
+}
+
+test "MCS-51 checks bus signatures and manages a hardware reset entry" {
+    let source = "namespace io;\npub const MCS51_ROM_SIZE: u32 = 256\npub service MCS51 { fn xread(address: u16) -> u8\nfn xwrite(address: u16, data: u8) }\npub fn reset() needs { MCS51 } { MCS51.xwrite(0x1234, MCS51.xread(0x4567)) }"
+    let image = compile(source)?
+    assert image.listing.contains("75 81 5F")
+    assert image.listing.contains("-> reset")
+    assert image.listing.contains("90 45 67")
+    assert image.listing.contains("90 12 34")
+    assert image.listing.contains("F0 line")
+    assert rejected("namespace io;\npub service MCS51 { fn xread(address: u16) -> u16 }\npub fn reset() {}", "expected MCS51.xread")
+    assert rejected("namespace io;\npub fn main() {}\npub fn reset() {}", "either main or reset")
+}
