@@ -57,6 +57,21 @@ test "MCS-51 word lookup selects both code pages and records all source sites" {
     assert image.rom[0x5ff] == 255
 }
 
+test "MCS-51 reads relative to PC without loading DPTR" {
+    let source = "namespace io;\npub const MCS51_ROM_SIZE: u32 = 512\npub const MCS51_EXPLICIT: bool = true\npub const AT_reset: u16 = 0xff\npub service MCS51 { fn code_after_pc(offset: u8) -> u8 }\npub struct Device { pub acc: u8, pub index: u8 }\npub const SFR_acc: u8 = 0xe0\npub const REG_index: u8 = 7\npub fn reset(mut hw: Device) needs { MCS51 } {\n    hw.acc = MCS51.code_after_pc(hw.acc)\n    hw.acc = MCS51.code_after_pc(hw.index)\n}"
+    let image = compile(source)?
+    assert image.rom[0xff] == 0x83
+    assert image.rom[0x100] == 0xef
+    assert image.rom[0x101] == 0x83
+    assert image.listing.contains("83 line 10")
+    assert image.listing.contains("83 line 11")
+}
+
+test "MCS-51 requires a byte offset and explicit registers for PC-relative reads" {
+    assert rejected("namespace io;\npub service MCS51 { fn code_after_pc(offset: u16) -> u8 }\npub fn reset() {}", "expected MCS51.code_after_pc")
+    assert rejected("namespace io;\npub service MCS51 { fn code_after_pc(offset: u8) -> u8 }\npub struct Device { pub port: u8 }\npub const SFR_port: u8 = 0x90\npub fn reset(mut hw: Device) needs { MCS51 } { hw.port = MCS51.code_after_pc(hw.port) }", "requires the explicit register ABI")
+}
+
 test "MCS-51 checked integer arithmetic traps while wrapping code uses INC" {
     let checked = "namespace io;\npub const MCS51_ROM_SIZE: u32 = 512\npub struct Device { pub x: u8 }\npub const IRAM_x: u8 = 0x27\n"
     let trap = checked.clone()

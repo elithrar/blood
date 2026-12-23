@@ -22,7 +22,7 @@ priv fn check_service(tree: blood.Surface, g: Generator, item: blood.SurfaceItem
         "push" => "(u8) -> ()"
         "pop" => "(mut u8) -> ()"
         "page_read" | "indirect_read" | "rotate_left" | "rotate_right" |
-        "rotate_carry_left" | "rotate_carry_right" | "swap_nibbles" | "decimal_adjust" => "(u8) -> u8"
+        "rotate_carry_left" | "rotate_carry_right" | "swap_nibbles" | "decimal_adjust" | "code_after_pc" => "(u8) -> u8"
         _ => fail problem(g, "unknown operation MCS51.$name")
     }
     let .Sig { generics, params, ret, needs_row, fails_row } = item.kind else {
@@ -112,6 +112,8 @@ priv fn operation(tree: blood.Surface, mut g: Generator, member: str, args: [blo
             else if member == "rotate_carry_left" { 0x33 }
             else if member == "rotate_carry_right" { 0x13 }
             else if member == "swap_nibbles" { 0xc4 }
+            // MOVC A,@A+PC reads after this instruction and leaves DPTR untouched.
+            else if member == "code_after_pc" { 0x83 }
             else if member == "decimal_adjust" { 0xd4 }
             else { fail problem(g, "unknown MCS51 operation '$member'") }
         load(mut g, a.addr)?

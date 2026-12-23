@@ -162,6 +162,18 @@ addresses constrain transfer encodings for fixed layouts. Long sites can
 also retain a two-byte immediate zero load. `MCS51_TABLE_CURSOR` names
 a scratch register for a 256-word flash table indexed by a byte.
 
+For a nearby code table, declare `fn code_after_pc(offset: u8) -> u8` in
+`MCS51`. In explicit mode, `hw.acc = MCS51.code_after_pc(hw.acc)` emits
+one `MOVC A,@A+PC` (83h) when `hw.acc` is bound to ACC. It replaces A with
+the byte at the address **after** the instruction plus the unsigned value
+of A. DPTR and carry are preserved. A register operand such as R7 adds
+a load into A before the read.
+
+At 00FFh, offsets 0 and 255 read 0100h and 01FFh. Count any intervening
+instructions in that offset, including jumps over the table. Verify the
+final distances in the listing when a branch changes size. Use
+`code_byte(base, offset)` for a table addressed through DPTR.
+
 ## Limits and checks
 
 This is a freestanding source subset. It has no heap, general string
