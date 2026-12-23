@@ -79,7 +79,7 @@ priv fn condition(tree: blood.Surface, mut g: Generator, id: blood.SurfaceExprId
                 }
             } else if op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge {
                 let width = std.num.max(width_of(tree, g, lhs)?, width_of(tree, g, rhs)?)
-                let (a, b) = operands(tree, mut g, lhs, rhs, width, false)?
+                let (a, b) = operands(tree, mut g, lhs, rhs, width, op)?
                 compare(mut g, op, a, b, yes, to)?
             } else { fail problem(g, "expected a comparison or boolean expression") }
         }

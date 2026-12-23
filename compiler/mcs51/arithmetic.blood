@@ -5,16 +5,6 @@ priv fn trap_if(mut g: Generator, op: Vec<u64>) {
     branch(mut g, op, ".trap")
 }
 
-priv fn trap_zero(mut g: Generator, divisor: Value) fails { Fault } {
-    if divisor.addr >= IMM {
-        if divisor.addr == IMM { fail problem(g, "division by zero") }
-        return
-    }
-    load(mut g, divisor.addr)?
-    for i in 1..divisor.width { alu(mut g, 0x44, divisor.addr + i)? }
-    trap_if(mut g, [0x60])
-}
-
 /// Accumulate each unsigned 8x8 partial product from low to high. In checked
 /// mode every partial sum is monotone, so a carry past the result is fatal.
 priv fn multiply(mut g: Generator, dst: Value, left: Value, right: Value) fails { Fault } {
@@ -58,45 +48,109 @@ priv fn multiply(mut g: Generator, dst: Value, left: Value, right: Value) fails 
     assign(mut g, dst, product)?
 }
 
-priv fn divide(mut g: Generator, dst: Value, left: Value, right: Value, remainder: bool) fails { Fault } {
-    let a = stable_operand(mut g, left)?
-    let b = stable_operand(mut g, right)?
-    trap_zero(mut g, b)?
-    if left.width <= 1 && right.width <= 1 {
-        move_byte(mut g, BREG, b.addr)?
-        load(mut g, a.addr)?
-        emit(mut g, [0x84])
-        assign(mut g, dst, Value { addr: if remainder { BREG } else { ACC } })?
-        return
+priv fn divide_byte(mut g: Generator, high: u64, divisor: u64) fails { Fault } {
+    if divisor == IMM { fail problem(g, "division by zero") }
+    if divisor < IMM {
+        load(mut g, divisor)?
+        trap_if(mut g, [0x60])
+        store(mut g, BREG)?
+    } else { move_byte(mut g, BREG, divisor)? }
+    load(mut g, high)?
+    emit(mut g, [0x84])
+}
+
+/// Start with the most significant dividend byte. A holds the quotient
+/// and B the remainder. For divisors above 255 these are always 0 and high.
+priv fn divide_high(mut g: Generator, high: u64, b: Value) fails { Fault } {
+    if b.width == 1 { divide_byte(mut g, high, b.addr)?; return }
+    let ready = fresh(mut g)
+    if b.addr < IMM {
+        let wide = fresh(mut g)
+        test_byte(mut g, Value { addr: b.addr + 1, width: b.width - 1 }, true, wide)?
+        divide_byte(mut g, high, b.addr)?
+        transfer(mut g, .Jump, ready)
+        mark(mut g, wide)
     }
-    // Restoring unsigned division injects only the dividend's original
-    // bits. The remainder therefore fits even before each subtraction.
-    let width = std.num.max(left.width, right.width)
-    let q = allocate(mut g, width)?
-    let r = allocate(mut g, width)?
-    let difference = allocate(mut g, width)?
-    let count = allocate(mut g, 1)?
-    assign(mut g, q, a)?
-    assign(mut g, r, immediate(0, width))?
-    assign(mut g, count, immediate(8 * width, 1))?
-    let again = fresh(mut g)
-    let smaller = fresh(mut g)
-    mark(mut g, again)
-    shift_once(mut g, q, true)?
-    for i in 0..width {
+    move_byte(mut g, BREG, high)?
+    load(mut g, IMM)?
+    mark(mut g, ready)
+}
+
+/// XCH preserves carry and keeps the byte remainder in A between iterations.
+/// Only the private quotient bytes are exchanged with the accumulator.
+priv fn divide_byte_bit(mut g: Generator, low: Value, b: Value, smaller: str) fails { Fault } {
+    for i in 0..low.width {
+        emit(mut g, [0xc5, low.addr + i])
+        if i == 0 { emit(mut g, [0x25, ACC]) } else { emit(mut g, [0x33]) }
+        emit(mut g, [0xc5, low.addr + i])
+    }
+    emit(mut g, [0x33])
+    // The shifted remainder is at most 2*d - 1. A ninth bit guarantees
+    // subtraction, but must be cleared before SUBB interprets it as a borrow.
+    let ninth = b.addr < IMM || b.addr - IMM > 128
+    let subtract = fresh(mut g)
+    if ninth { branch(mut g, [0x40], subtract) }
+    let compare = compare_bytes(g, Value { addr: ACC }, b)?
+    compare.push(0) // CJNE sets CY without changing A.
+    emit(mut g, compare)
+    branch(mut g, [0x40], smaller)
+    if ninth {
+        mark(mut g, subtract)
+        emit(mut g, [0xc3])
+    }
+    alu(mut g, 0x94, b.addr)?
+}
+
+priv fn divide_wide_bit(mut g: Generator, r: Value, b: Value, smaller: str) fails { Fault } {
+    let difference = allocate(mut g, r.width)?
+    for i in 0..r.width {
         load(mut g, r.addr + i)?
         emit(mut g, [0x33])
         store(mut g, r.addr + i)?
     }
     emit(mut g, [0xc3])
-    for i in 0..width {
+    for i in 0..r.width {
         load(mut g, r.addr + i)?
         alu(mut g, 0x94, byte_at(b, i))?
         store(mut g, difference.addr + i)?
     }
     branch(mut g, [0x40], smaller)
     assign(mut g, r, difference)?
-    inc_dec(mut g, Value { addr: q.addr }, true)?
+}
+
+priv fn divide(mut g: Generator, dst: Value, left: Value, right: Value, remainder: bool) fails { Fault } {
+    let a = stable_operand(mut g, left)?
+    let b = stable_operand(mut g, right)?
+    if b.addr >= IMM && b.addr - IMM < 256 { b.width = 1 }
+    let width = std.num.max(a.width, b.width)
+    divide_high(mut g, byte_at(a, width - 1), b)?
+    if width == 1 {
+        assign(mut g, dst, Value { addr: if remainder { BREG } else { ACC } })?
+        return
+    }
+    // The top quotient byte is final. Only the lower bytes shift, feeding
+    // dividend bits into the remainder and accepting quotient bits in turn.
+    let q = allocate(mut g, if remainder { width - 1 } else { width })?
+    let low = Value { addr: q.addr, width: width - 1 }
+    if !remainder { store(mut g, q.addr + low.width)? }
+    assign(mut g, low, a)?
+    let count = allocate(mut g, 1)?
+    assign(mut g, count, immediate(8 * low.width, 1))?
+    let r = Value { addr: ACC }
+    if b.width == 1 { load(mut g, BREG)? }
+    else {
+        r = allocate(mut g, width)?
+        assign(mut g, r, Value { addr: BREG })?
+    }
+    let again = fresh(mut g)
+    let smaller = fresh(mut g)
+    mark(mut g, again)
+    if b.width == 1 { divide_byte_bit(mut g, low, b, smaller)? }
+    else {
+        shift_once(mut g, low, true)?
+        divide_wide_bit(mut g, r, b, smaller)?
+    }
+    if !remainder { inc_dec(mut g, Value { addr: q.addr }, true)? }
     mark(mut g, smaller)
     branch(mut g, [0xd5, count.addr], again)
     if remainder { assign(mut g, dst, r)? } else { assign(mut g, dst, q)? }
