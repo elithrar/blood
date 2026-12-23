@@ -224,7 +224,11 @@ priv fn lookup(tree: blood.Surface, mut g: Generator, dst: Value, base: blood.Su
     // Check and index with the same sample. A peripheral or interrupt can
     // change the source, and MOV DPTR overwrites both pointer bytes.
     let checked = idx.addr < IMM && (idx.width > 1 || count < 256)
-    let saved = if checked || idx.addr == ACC || idx.addr == DPL || idx.addr == DPL + 1 { copy_value(mut g, idx)? } else { idx }
+    // Static frame slots cannot be shared with an interrupt. Locals are
+    // already stable, unlike mapped fields and the machine registers.
+    let local = idx.addr >= g.layout.scratch && idx.addr + idx.width <= g.high
+    let save = (checked && !local) || idx.addr == ACC || idx.addr == DPL || idx.addr == DPL + 1
+    let saved = if save { copy_value(mut g, idx)? } else { idx }
     if checked {
         emit(mut g, [0xc3])
         for i in 0..2 {
