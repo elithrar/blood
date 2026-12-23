@@ -1,0 +1,139 @@
+namespace blood.mcs51;
+
+priv fn arguments(tree: blood.Surface, mut g: Generator, name: str, args: [blood.SurfaceArg]) -> Value fails { Fault } {
+    let entry = g.functions.get_cloned(name) ?? fail problem(g, "unknown function '$name'")
+    if !g.layout.explicit && (entry.vector != 0 || name == "main") {
+        fail problem(g, "cannot call a managed interrupt or reset handler")
+    }
+    let first: u64 = if entry.device.is_empty() { 0 } else { 1 }
+    if args.len() != first + entry.params.len() { fail problem(g, "wrong argument count in $name") }
+    if first == 1 {
+        let caller = g.functions.get_view(g.owner) ?? fail problem(g, "call outside a function")
+        if source_path(tree, args[0].value)? != caller.device { fail problem(g, "pass the caller's Device") }
+    }
+    let values: Vec<Value> = []
+    for i in first..args.len() {
+        let actual = value(tree, mut g, args[i].value)?
+        values.push(copy_value(mut g, actual)?)
+    }
+    for i in 0..entry.params.len() { assign(mut g, entry.params[i], values[i])? }
+    let calls = g.edges.get_cloned(g.owner) ?? []
+    calls.push(name.clone())
+    g.edges.insert(g.owner.clone(), move calls)
+    entry.result
+}
+
+priv fn value(tree: blood.Surface, mut g: Generator, id: blood.SurfaceExprId) -> Value fails { Fault } {
+    if simple(tree, g, id)? is .Some(v) { return v }
+    if tree.exprs[id.index()].kind is .DotCall { recv, member, args, .. } && source_path_or_empty(tree, recv) == "MCS51" {
+        return operation(tree, mut g, member, args)?
+    }
+    let size = width_of(tree, g, id)?
+    let dest = allocate(mut g, size)?
+    evaluate(tree, mut g, dest, id)?
+    dest
+}
+
+priv fn source_path_or_empty(tree: blood.Surface, id: blood.SurfaceExprId) -> str {
+    if tree.exprs[id.index()].kind is .Path { name } { return name.clone() }
+    ""
+}
+
+priv fn operands(tree: blood.Surface, mut g: Generator, lhs: blood.SurfaceExprId, rhs: blood.SurfaceExprId) -> (Value, Value) fails { Fault } {
+    let a = value(tree, mut g, lhs)?
+    if simple(tree, g, rhs)? is .Some(b) { return (a, b) }
+    let saved = copy_value(mut g, a)?
+    let b = value(tree, mut g, rhs)?
+    (saved, b)
+}
+
+priv fn carry_logic(tree: blood.Surface, mut g: Generator, op: std.meta.BinOp, lhs: blood.SurfaceExprId, rhs: blood.SurfaceExprId) -> bool fails { Fault } {
+    if !(op is .And | .Or) { return false }
+    let .Some(a) = simple(tree, g, lhs)? else { return false }
+    if a.addr != CY { return false }
+    let other = rhs
+    let negated = false
+    if tree.exprs[rhs.index()].kind is .Unary { op: .Not, operand } {
+        other = operand
+        negated = true
+    }
+    let .Some(b) = simple(tree, g, other)? else { return false }
+    if !bit(b.addr) { return false }
+    let opcode: u64 = if op is .And { if negated { 0xb0 } else { 0x82 } } else { if negated { 0xa0 } else { 0x72 } }
+    emit(mut g, [opcode, b.addr - BIT])
+    true
+}
+
+priv fn evaluate(tree: blood.Surface, mut g: Generator, dst: Value, id: blood.SurfaceExprId) fails { Fault } {
+    if simple(tree, g, id)? is .Some(v) { assign(mut g, dst, v)?; return }
+    match tree.exprs[id.index()].kind {
+        .Call { callee, args, .. } => {
+            let name = source_path(tree, callee)?
+            let result = arguments(tree, mut g, name, args)?
+            transfer(mut g, .Call, name)
+            if dst.width > 0 {
+                if result.width == 0 { fail problem(g, "expected a return value from $name") }
+                assign(mut g, dst, result)?
+            }
+        }
+        .DotCall { recv, member, args, .. } => {
+            if source_path_or_empty(tree, recv) == "MCS51" {
+                let result = operation(tree, mut g, member, args)?
+                if dst.width != 0 {
+                    if result.width == 0 { fail problem(g, "expected a return value from MCS51.$member") }
+                    assign(mut g, dst, result)?
+                }
+            } else if member == "byte" && args.len() == 1 && g.strings.contains(source_path_or_empty(tree, recv)) {
+                if dst.width == 0 { fail problem(g, "discarded string byte") }
+                lookup(tree, mut g, dst, recv, args[0].value)?
+            } else if args.is_empty() && (member == "to_u32" || member == "to_u16" || member == "to_u8") {
+                let result = value(tree, mut g, recv)?
+                assign(mut g, dst, result)?
+            } else { fail problem(g, "unsupported method '$member'") }
+        }
+        .Index { base, index } => lookup(tree, mut g, dst, base, index)?
+        .Unary { op, operand } => {
+            let src = value(tree, mut g, operand)?
+            if op is .BitNot || (op is .Not && bit(dst.addr) && dst.addr == src.addr) {
+                invert(mut g, dst, src)?
+            } else if op is .Not {
+                load(mut g, src.addr)?
+                alu(mut g, 0x64, IMM + 1)?
+                store(mut g, dst.addr)?
+            } else { fail problem(g, "unsupported unary operation") }
+        }
+        .Binary { op, lhs, rhs } => {
+            if dst.addr == CY && carry_logic(tree, mut g, op, lhs, rhs)? { return }
+            if op is .And | .Or | .Lt | .Le | .Gt | .Ge | .Eq | .Ne {
+                let yes = fresh(mut g)
+                let done = fresh(mut g)
+                condition(tree, mut g, id, true, yes)?
+                assign(mut g, dst, immediate(0, 1))?
+                transfer(mut g, .Jump, done)
+                mark(mut g, yes)
+                assign(mut g, dst, immediate(1, 1))?
+                mark(mut g, done)
+            } else {
+                let (a, b) = operands(tree, mut g, lhs, rhs)?
+                arithmetic(mut g, dst, op, a, b)?
+            }
+        }
+        .If { cond, then_branch, else_branch } => {
+            let other = else_branch ?? fail problem(g, "value if needs an else branch")
+            let no = fresh(mut g)
+            let done = fresh(mut g)
+            condition(tree, mut g, cond, false, no)?
+            evaluate(tree, mut g, dst, then_branch)?
+            transfer(mut g, .Jump, done)
+            mark(mut g, no)
+            evaluate(tree, mut g, dst, other)?
+            mark(mut g, done)
+        }
+        .Block { stmts, tail } => {
+            for stmt in stmts { statement(tree, mut g, stmt, false)? }
+            let last = tail ?? fail problem(g, "expected value at end of block")
+            evaluate(tree, mut g, dst, last)?
+        }
+        _ => fail problem(g, "unsupported value expression")
+    }
+}

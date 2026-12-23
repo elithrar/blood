@@ -109,6 +109,7 @@ Package {
             ]
             exclude: ["compiler/query/*_tests.blood", "compiler/query/*_spec.blood"]
         }
+        Batch { name: "mcs51", include: ["compiler/mcs51/*.blood"], exclude: ["compiler/*_tests.blood"] }
         Batch { name: "drive-labels", include: ["compiler/drive/labels/*.blood"], exclude: ["compiler/*_tests.blood"] }
         Batch { name: "emit", include: ["compiler/emit/*.blood"], exclude: ["compiler/*_tests.blood"] }
         Batch { name: "runner", include: ["compiler/runner/*.blood"], exclude: ["compiler/*_tests.blood"] }

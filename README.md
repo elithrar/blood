@@ -57,6 +57,8 @@ To build for older CPUs, set `BLOOD_CPU=generic`. WebAssembly builds need `wasm-
 
 On macOS and Linux, `blood update` installs the latest release, and Blood downloads the compiler version a project pins if you don't have it. On Windows, run the installer again. Blood sends no usage data and never checks for updates by itself.
 
+This fork also supports [building bare-metal 8051 and 8052 programs](docs/mcs51.md) with `blood build --target mcs51`.
+
 ## Examples
 
 Paste an example at the end of `main.blood` in the `hello` project and run `blood test`.

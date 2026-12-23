@@ -593,6 +593,7 @@ priv fn cli_build_default_out_stem(entry: str) -> Option<str> {
 /// `--emit-ir` exports a directory (removing stale shards and `native/`) and requires an explicit
 /// `-o DIR`, so it never gets an implicit path here.
 priv fn cli_build_default_out(entry: str, kind: blood.drive_core.LinkKind, target: str) -> Option<str> {
+    if target == blood.mcs51.TARGET && entry.ends_with(".blood") { return .Some("${entry[0..entry.len() - 6]}.bin") }
     let stem = cli_build_default_out_stem(entry) ?? return Option<str>.None
     let prof: compiler.TargetProfile = match (try blood.drive_core.Target.parse_or_host(target)).ok() {
         Option.Some(t) => t.profile()
