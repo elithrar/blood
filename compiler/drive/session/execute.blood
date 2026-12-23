@@ -360,8 +360,9 @@ priv fn qv2_run_with_warnings(mut daemon: Option<DaemonState>, raw_inv: CliInvoc
     let db = raw_inv.db.clone()
     let fmt = raw_inv.format
     let active_store_dir = k2_store_dir(db)
-    if raw_inv.cmd is .Build { entry, out, target, kind, emit_ir, dev, symbols, strip_blame, lto, pgo, opt, sanitizer, .. } && target == blood.mcs51.TARGET {
-        if !(kind is .Executable) || emit_ir || dev || symbols || strip_blame || lto is .Some(_) ||
+    if raw_inv.cmd is .Build { entry, out, target, kind, emit_ir, dev, symbols, strip_blame, no_fallback, state_type, emit_header, rt_prefix, lto, pgo, opt, sanitizer } && target == blood.mcs51.TARGET {
+        if !(kind is .Executable) || emit_ir || dev || symbols || strip_blame || no_fallback ||
+            state_type is .Some(_) || emit_header is .Some(_) || rt_prefix != "" || lto is .Some(_) ||
             pgo is .Some(_) || opt is .Some(_) || !(sanitizer is .None) {
             return cli_usage_refusal("mcs51 supports firmware builds without host link, IR or optimization flags", fmt)
         }
@@ -372,7 +373,9 @@ priv fn qv2_run_with_warnings(mut daemon: Option<DaemonState>, raw_inv: CliInvoc
         let check = CliInvocation { cmd: Command.Check { names: [entry.clone()] }, verb: "check", ..raw_inv.clone() }
         let accepted = qv2_run_in_resident_body(mut daemon, check, root, mut lib, identity, mut prof, opts, mut active_store_dir, mut warnings)?
         if accepted.code != 0u8 { return accepted }
-        let path = if out == "" { "$entry.bin" } else { out.clone() }
+        let path = if out == "" {
+            cli_build_default_out(entry, kind, target) ?? return cli_usage_refusal("pass -o OUT for the firmware image", fmt)
+        } else { out.clone() }
         return mcs51_output(entry, path, source, fmt)
     }
     let result = qv2_run_in_resident_body(mut daemon, raw_inv, root, mut lib, identity, mut prof, opts, mut active_store_dir, mut warnings)?
