@@ -30,6 +30,8 @@ priv struct Routine {
 priv struct Generator {
     priv layout: Layout = Layout {}
     priv parts: Vec<Part> = []
+    // A copy in Rn is valid only at the recorded instruction boundary.
+    priv acc_copy: Option<(u64, u64)> = .None
     priv starts: Vec<u64> = [0]
     priv line: u64 = 1
     priv serial: u64 = 0

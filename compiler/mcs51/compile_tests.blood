@@ -70,6 +70,31 @@ test "MCS-51 checked integer arithmetic traps while wrapping code uses INC" {
     assert !fast.listing.contains("-> .trap")
 }
 
+test "MCS-51 shares DIV AB between adjacent byte quotient and remainder stores" {
+    let source = "namespace sample;\npub const MCS51_ROM_SIZE: u32 = 256\npub const IRAM_n: u8 = 0x20\npub const IRAM_d: u8 = 0x21\npub const IRAM_q: u8 = 0x22\npub const IRAM_r: u8 = 0x23\npub struct Device { pub n: u8, pub d: u8, pub q: u8, pub r: u8 }\npub fn main(mut hw: Device) {\n hw.q = hw.n / hw.d\n hw.r = hw.n % hw.d\n}"
+    let image = compile(source)?
+    assert image.listing.count("  84 line ") == 1
+    assert image.listing.contains("-> .trap line 9")
+    assert image.listing.contains("  F5 22 line 9")
+    assert image.listing.contains("  85 F0 23 line 10")
+}
+
+test "MCS-51 reuses a quotient as an immediate table offset only while A is live" {
+    let source = "namespace sample;\npub const MCS51_EXPLICIT: bool = true\npub const IRAM_n: u8 = 0x20\npub const REG_q: u8 = 2\npub const REG_r: u8 = 3\npub const SFR_acc: u8 = 0xe0\npub struct Device { pub n: u8, pub q: u8, pub r: u8, pub acc: u8 }\npub service MCS51 { fn code_byte(base: u16, offset: u8) -> u8 }\npub fn reset(mut hw: Device) needs { MCS51 } {\n hw.q = hw.n / 10\n hw.r = hw.n % 10\n hw.acc = MCS51.code_byte(0x100, hw.q)\n hw.acc = MCS51.code_byte(0x200, hw.q)\n}"
+    let image = compile(source)?
+    assert image.listing.contains("  84 line 10")
+    assert image.listing.contains("  FA line 10")
+    assert image.listing.contains("  AB F0 line 11")
+    assert !image.listing.contains("  EA line 12")
+    assert image.listing.contains("  EA line 13")
+    assert !image.listing.contains("-> .trap")
+}
+
+test "MCS-51 keeps separate divides for port reads, aliases and distinct operands" {
+    let source = "namespace sample;\npub const SFR_port: u8 = 0x90\npub const IRAM_n: u8 = 0x20\npub const IRAM_q: u8 = 0x21\npub const IRAM_r: u8 = 0x22\npub struct Device { pub port: u8, pub n: u8, pub q: u8, pub r: u8 }\npub fn main(mut hw: Device) {\n hw.q = hw.port / 10\n hw.r = hw.port % 10\n hw.n = hw.n / 10\n hw.r = hw.n % 10\n hw.q = hw.n / 10\n hw.r = hw.n % 11\n hw.q = hw.n / hw.q\n hw.r = hw.n % hw.q\n}"
+    assert compile(source)?.listing.count("  84 line ") == 8
+}
+
 test "MCS-51 manages word and double-word arithmetic and widening" {
     let source = "namespace math;\npub const MCS51_ROM_SIZE: u32 = 4096\npub const IRAM_result: u8 = 0x20\npub struct Device { pub result: u32 }\n@overflow(wrap)\npub fn scale(input: u16, divisor: u8) -> u32 { let wide: u32 = input.to_u32() * 256u32\n (wide / divisor.to_u32()) >> 1 }\npub fn main(mut hw: Device) { hw.result = scale(5500, 3) }"
     let image = compile(source)?

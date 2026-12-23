@@ -162,7 +162,16 @@ priv fn emit_statement(tree: blood.Surface, mut g: Generator, id: blood.SurfaceE
     g.line = line_of(g, expr.span.lo)
     match expr.kind {
         .Block { stmts, tail } => {
-            for stmt in stmts {
+            let i: u64 = 0
+            while i < stmts.len() {
+                let stmt = stmts[i]
+                i += 1
+                let next: Option<blood.SurfaceExprId> = if i < stmts.len() { .Some(stmts[i]) } else { tail }
+                if next is .Some(other) && divide_pair(tree, mut g, stmt, other)? {
+                    if i == stmts.len() { return false }
+                    i += 1
+                    continue
+                }
                 if statement(tree, mut g, stmt, false)? { return true }
             }
             if tail is .Some(v) { return statement(tree, mut g, v, last)? }
