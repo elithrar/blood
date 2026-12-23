@@ -34,6 +34,7 @@ priv struct Generator {
     priv line: u64 = 1
     priv serial: u64 = 0
     priv owner: str = ""
+    priv start: str = "main"
     priv constants: Map<str, Value> = Map.new()
     priv fields: Map<str, Value> = Map.new()
     priv functions: Map<str, Routine> = Map.new()

@@ -2,7 +2,7 @@ namespace blood.mcs51;
 
 priv fn arguments(tree: blood.Surface, mut g: Generator, name: str, args: [blood.SurfaceArg]) -> Value fails { Fault } {
     let entry = g.functions.get_cloned(name) ?? fail problem(g, "unknown function '$name'")
-    if !g.layout.explicit && (entry.vector != 0 || name == "main") {
+    if !g.layout.explicit && (entry.vector != 0 || name == g.start) {
         fail problem(g, "cannot call a managed interrupt or reset handler")
     }
     let first: u64 = if entry.device.is_empty() { 0 } else { 1 }
@@ -13,7 +13,7 @@ priv fn arguments(tree: blood.Surface, mut g: Generator, name: str, args: [blood
     }
     let values: Vec<Value> = []
     for i in first..args.len() {
-        let actual = value(tree, mut g, args[i].value)?
+        let actual = value_in(tree, mut g, args[i].value, entry.params[i - first].width)?
         values.push(copy_value(mut g, actual)?)
     }
     for i in 0..entry.params.len() { assign(mut g, entry.params[i], values[i])? }
@@ -24,11 +24,17 @@ priv fn arguments(tree: blood.Surface, mut g: Generator, name: str, args: [blood
 }
 
 priv fn value(tree: blood.Surface, mut g: Generator, id: blood.SurfaceExprId) -> Value fails { Fault } {
+    value_in(tree, mut g, id, 0)?
+}
+
+/// Unsuffixed literals get their type from the enclosing slot. A sum of
+/// two small literals can require the full width even before assignment.
+priv fn value_in(tree: blood.Surface, mut g: Generator, id: blood.SurfaceExprId, expected: u64) -> Value fails { Fault } {
     if simple(tree, g, id)? is .Some(v) { return v }
     if tree.exprs[id.index()].kind is .DotCall { recv, member, args, .. } && source_path_or_empty(tree, recv) == "MCS51" {
         return operation(tree, mut g, member, args)?
     }
-    let size = width_of(tree, g, id)?
+    let size = if expected != 0 { expected } else { width_of(tree, g, id)? }
     let dest = allocate(mut g, size)?
     evaluate(tree, mut g, dest, id)?
     dest
@@ -39,11 +45,11 @@ priv fn source_path_or_empty(tree: blood.Surface, id: blood.SurfaceExprId) -> st
     ""
 }
 
-priv fn operands(tree: blood.Surface, mut g: Generator, lhs: blood.SurfaceExprId, rhs: blood.SurfaceExprId) -> (Value, Value) fails { Fault } {
-    let a = value(tree, mut g, lhs)?
+priv fn operands(tree: blood.Surface, mut g: Generator, lhs: blood.SurfaceExprId, rhs: blood.SurfaceExprId, width: u64, shift_count: bool) -> (Value, Value) fails { Fault } {
+    let a = value_in(tree, mut g, lhs, width)?
     if simple(tree, g, rhs)? is .Some(b) { return (a, b) }
     let saved = copy_value(mut g, a)?
-    let b = value(tree, mut g, rhs)?
+    let b = value_in(tree, mut g, rhs, if shift_count { 0 } else { width })?
     (saved, b)
 }
 
@@ -93,7 +99,7 @@ priv fn evaluate(tree: blood.Surface, mut g: Generator, dst: Value, id: blood.Su
         }
         .Index { base, index } => lookup(tree, mut g, dst, base, index)?
         .Unary { op, operand } => {
-            let src = value(tree, mut g, operand)?
+            let src = value_in(tree, mut g, operand, dst.width)?
             if op is .BitNot || (op is .Not && bit(dst.addr) && dst.addr == src.addr) {
                 invert(mut g, dst, src)?
             } else if op is .Not {
@@ -114,7 +120,7 @@ priv fn evaluate(tree: blood.Surface, mut g: Generator, dst: Value, id: blood.Su
                 assign(mut g, dst, immediate(1, 1))?
                 mark(mut g, done)
             } else {
-                let (a, b) = operands(tree, mut g, lhs, rhs)?
+                let (a, b) = operands(tree, mut g, lhs, rhs, dst.width, op is .Shl | .Shr)?
                 arithmetic(mut g, dst, op, a, b)?
             }
         }
