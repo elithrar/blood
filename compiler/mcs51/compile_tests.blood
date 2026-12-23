@@ -78,6 +78,14 @@ test "MCS-51 manages word and double-word arithmetic and widening" {
     assert image.listing.contains("A4 line")
 }
 
+test "MCS-51 wide division leaves space for a checked word lookup" {
+    // The default 48-byte static area also holds the saved index and sum.
+    let source = "namespace math;\npub const MCS51_ROM_SIZE: u32 = 4096\npub const IRAM_total: u8 = 0x26\npub const IRAM_index: u8 = 0x21\npub const IRAM_out: u8 = 0x22\npub const DATA: [u16; 2] = [10, 20]\npub struct Device { pub total: u16, pub index: u8, pub out: u32 }\n@overflow(wrap)\npub fn scale(input: u16, divisor: u8) -> u32 { let wide: u32 = input.to_u32() * 256u32\n (wide / divisor.to_u32()) >> 1 }\npub fn main(mut hw: Device) { hw.total += DATA[hw.index.to_u64()]\n hw.out = scale(hw.total, 3) }"
+    let image = compile(source)?
+    assert image.listing.contains("-> scale")
+    assert image.listing.contains("93 line 11")
+}
+
 test "MCS-51 compile-time options and exact adjacent origins" {
     let source = "namespace io;\npub const MCS51_ROM_SIZE: u32 = 256\npub const MCS51_EXPLICIT: bool = true\npub const ENABLE: bool = true\npub const AT_reset: u16 = 0x10\npub const AT_wait: u16 = 0x13\npub struct Device { pub port: u8 }\npub const SFR_port: u8 = 0x90\npub fn reset(mut hw: Device) { if ENABLE { hw.port = 0x60 } else { hw.port = 0x20 }\n return wait(mut hw) }\npub fn wait(mut hw: Device) { return wait(mut hw) }"
     let image = compile(source)?

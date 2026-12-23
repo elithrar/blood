@@ -121,6 +121,14 @@ priv fn copy_value(mut g: Generator, v: Value) -> Value fails { Fault } {
     local
 }
 
+/// Repeated reads within one instruction sequence need one hardware sample.
+/// Live static slots already hold that sample and cannot alias an interrupt.
+/// Callers that mutate the copy still need copy_value.
+priv fn stable_operand(mut g: Generator, v: Value) -> Value fails { Fault } {
+    if v.addr >= g.layout.scratch && v.addr + v.width <= g.next { return v }
+    copy_value(mut g, v)?
+}
+
 priv fn shift_once(mut g: Generator, dst: Value, left: bool) fails { Fault } {
     if !left { emit(mut g, [0xc3]) }
     for i in 0..dst.width {
