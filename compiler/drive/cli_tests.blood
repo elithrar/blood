@@ -1259,6 +1259,9 @@ test "drive cli: build default output naming covers executables, wasm, libraries
     assert cli_build_default_out("demo.main", exe, "macos-arm64") is Option.Some("demo")
     assert cli_build_default_out("demo.main", exe, "windows-x64") is Option.Some("demo.exe")
     assert cli_build_default_out("demo.main", exe, "wasm32") is Option.Some("demo.wasm")
+    assert cli_build_default_out("led.blood", exe, "mcs51") is Option.Some("led.bin")
+    assert cli_build_default_out("../board/led.blood", exe, "mcs51") is Option.Some("led.bin")
+    assert cli_build_default_out(".blood", exe, "mcs51") is Option.None
     assert cli_build_default_out("demo.main", cdylib, "x86_64-unknown-linux-gnu") is Option.Some("libdemo.so")
     assert cli_build_default_out("demo.main", cdylib, "macos-arm64") is Option.Some("libdemo.dylib")
     assert cli_build_default_out("demo.main", cdylib, "windows-x64") is Option.Some("demo.dll")
