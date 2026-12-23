@@ -18,8 +18,8 @@ priv fn trap_zero(mut g: Generator, divisor: Value) fails { Fault } {
 /// Accumulate each unsigned 8x8 partial product from low to high. In checked
 /// mode every partial sum is monotone, so a carry past the result is fatal.
 priv fn multiply(mut g: Generator, dst: Value, left: Value, right: Value) fails { Fault } {
-    let a = copy_value(mut g, left)?
-    let b = copy_value(mut g, right)?
+    let a = stable_operand(mut g, left)?
+    let b = stable_operand(mut g, right)?
     if dst.width == 1 {
         move_byte(mut g, BREG, byte_at(b, 0))?
         load(mut g, byte_at(a, 0))?
@@ -59,8 +59,8 @@ priv fn multiply(mut g: Generator, dst: Value, left: Value, right: Value) fails 
 }
 
 priv fn divide(mut g: Generator, dst: Value, left: Value, right: Value, remainder: bool) fails { Fault } {
-    let a = copy_value(mut g, left)?
-    let b = copy_value(mut g, right)?
+    let a = stable_operand(mut g, left)?
+    let b = stable_operand(mut g, right)?
     trap_zero(mut g, b)?
     if left.width <= 1 && right.width <= 1 {
         move_byte(mut g, BREG, b.addr)?
@@ -224,11 +224,8 @@ priv fn lookup(tree: blood.Surface, mut g: Generator, dst: Value, base: blood.Su
     // Check and index with the same sample. A peripheral or interrupt can
     // change the source, and MOV DPTR overwrites both pointer bytes.
     let checked = idx.addr < IMM && (idx.width > 1 || count < 256)
-    // Static frame slots cannot be shared with an interrupt. Locals are
-    // already stable, unlike mapped fields and the machine registers.
-    let local = idx.addr >= g.layout.scratch && idx.addr + idx.width <= g.high
-    let save = (checked && !local) || idx.addr == ACC || idx.addr == DPL || idx.addr == DPL + 1
-    let saved = if save { copy_value(mut g, idx)? } else { idx }
+    let save = checked || idx.addr == ACC || idx.addr == DPL || idx.addr == DPL + 1
+    let saved = if save { stable_operand(mut g, idx)? } else { idx }
     if checked {
         emit(mut g, [0xc3])
         for i in 0..2 {
