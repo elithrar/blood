@@ -369,14 +369,24 @@ priv fn qv2_run_with_warnings(mut daemon: Option<DaemonState>, raw_inv: CliInvoc
         if !entry.ends_with(".blood") || out == entry || out.ends_with(".blood") {
             return cli_usage_refusal("use blood build --target mcs51 program.blood -o firmware.bin", fmt)
         }
-        let source = std.sys.Fs.read_text(entry) ?? return cli_usage_refusal("cannot read $entry", fmt)
-        let check = CliInvocation { cmd: Command.Check { names: [entry.clone()] }, verb: "check", ..raw_inv.clone() }
+        let units = match mcs51_collect_units(entry) {
+            .Ok(list) => list
+            .Err(reason) => return cli_usage_refusal(reason, fmt)
+        }
+        let check_names: Vec<str> = []
+        let flavor = std.path.host_flavor()
+        let parent = (try std.path.parent_in(flavor, entry)).ok() ?? ""
+        for u in units {
+            let p = if parent.is_empty() || parent == "." { u.name.clone() } else { "$parent/${u.name}" }
+            check_names.push(p)
+        }
+        let check = CliInvocation { cmd: Command.Check { names: check_names }, verb: "check", ..raw_inv.clone() }
         let accepted = qv2_run_in_resident_body(mut daemon, check, root, mut lib, identity, mut prof, opts, mut active_store_dir, mut warnings)?
         if accepted.code != 0u8 { return accepted }
         let path = if out == "" {
             cli_build_default_out(entry, kind, target) ?? return cli_usage_refusal("pass -o OUT for the firmware image", fmt)
         } else { out.clone() }
-        return mcs51_output(entry, path, source, fmt)
+        return mcs51_output(entry, path, units, fmt)
     }
     let result = qv2_run_in_resident_body(mut daemon, raw_inv, root, mut lib, identity, mut prof, opts, mut active_store_dir, mut warnings)?
     if result.code != 0u8 && result.text.contains(SUPERSEDED_MSG) {

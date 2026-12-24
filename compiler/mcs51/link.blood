@@ -12,7 +12,7 @@ pub struct Image {
 }
 
 @derive(Copy)
-priv enum Kind { Bytes, Label, Origin, Jump, Call, Branch, Table, Address }
+priv enum Kind { Bytes, Label, Origin, Float, Jump, Call, Branch, Table, Address, PcRead }
 
 priv struct Part {
     priv kind: Kind
@@ -32,10 +32,25 @@ priv struct Layout {
     priv model: u64 = 8051
     priv explicit: bool = false
     priv big_endian: bool = false
+    priv pack: bool = false
     priv table_cursor: Option<u64> = .None
     priv extra_sfr: Set<u64> = Set.new()
     priv wide: Set<u64> = Set.new()
     priv relative: Set<u64> = Set.new()
+}
+
+priv struct Atom {
+    priv start: u64
+    priv end: u64
+    priv pinned: bool
+    priv fixed_pc: u64
+    priv name: str
+}
+
+@derive(Copy)
+priv struct Span {
+    priv lo: u64
+    priv hi: u64
 }
 
 priv fn hex(n: u64, digits: u64) -> str {
@@ -51,10 +66,11 @@ priv fn hex(n: u64, digits: u64) -> str {
 priv fn length(p: Part) -> u64 {
     if p.adjacent_origin is .Some(at) && p.pc == at { return 0 }
     match p.kind {
-        .Label | .Origin => 0
+        .Label | .Origin | .Float => 0
         .Jump | .Call => if p.long { 3 } else { 2 }
         .Branch => p.data.len() + if p.long { 6 } else { 1 }
         .Address => 3
+        .PcRead => if p.long { 3 } else { 1 }
         .Bytes | .Table => p.data.len()
     }
 }
@@ -63,7 +79,333 @@ priv fn same_page(next: u64, to: u64) -> bool { (next & 0xf800) == (to & 0xf800)
 
 priv fn reachable(next: u64, to: u64) -> bool { next <= to + 128 && to <= next + 127 }
 
+priv fn atom_length(parts: [Part], atom: Atom) -> u64 {
+    let total: u64 = 0
+    for i in atom.start..atom.end {
+        let p = parts[i]
+        if p.adjacent_origin is .Some(at) && atom.pinned && atom.fixed_pc + total == at { continue }
+        total += match p.kind {
+            .Label | .Origin | .Float => 0
+            .Jump | .Call => if p.long { 3 } else { 2 }
+            .Branch => p.data.len() + if p.long { 6 } else { 1 }
+            .Address => 3
+            .PcRead => if p.long { 3 } else { 1 }
+            .Bytes | .Table => p.data.len()
+        }
+    }
+    total
+}
+
+priv fn split_atoms(parts: [Part]) -> Vec<Atom> {
+    let atoms: Vec<Atom> = []
+    let start: u64 = 0
+    let pinned = true
+    let fixed_pc: u64 = 0
+    let name = "reset"
+    let i: u64 = 0
+    while i < parts.len() {
+        let p = parts[i]
+        if p.kind is .Origin | .Float {
+            if i > start {
+                atoms.push(Atom { start, end: i, pinned, fixed_pc, name: name.clone() })
+            }
+            start = i
+            pinned = p.kind is .Origin
+            fixed_pc = if pinned { p.data[0] } else { 0 }
+            name = ""
+        } else if p.kind is .Label && name.is_empty() && !p.target.starts_with(".") {
+            name = p.target.clone()
+        }
+        i += 1
+    }
+    if parts.len() > start {
+        atoms.push(Atom { start, end: parts.len(), pinned, fixed_pc, name })
+    }
+    atoms
+}
+
+priv fn free_spans(occupied: Vec<Span>, capacity: u64) -> Vec<Span> {
+    let spans = occupied.clone()
+    // Insertion sort by start address.
+    let i: u64 = 1
+    while i < spans.len() {
+        let cur = spans[i]
+        let j = i
+        while j > 0 && spans[j - 1].lo > cur.lo {
+            spans[j] = spans[j - 1]
+            j -= 1
+        }
+        spans[j] = cur
+        i += 1
+    }
+    let free: Vec<Span> = []
+    let cursor: u64 = 0
+    for s in spans {
+        if s.lo > cursor { free.push(Span { lo: cursor, hi: s.lo }) }
+        if s.hi > cursor { cursor = s.hi }
+    }
+    if cursor < capacity { free.push(Span { lo: cursor, hi: capacity }) }
+    free
+}
+
+priv fn pick_gap(free: [Span], need: u64, max_end: Option<u64>, min_start: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_size: u64 = 0
+    for i in 0..free.len() {
+        let s = free[i]
+        let lo = std.num.max(s.lo, min_start)
+        let hi = match max_end {
+            .Some(limit) => std.num.min(s.hi, limit)
+            .None => s.hi
+        }
+        if hi <= lo || hi - lo < need { continue }
+        let avail = hi - lo
+        // When a PC-relative pinned table constrains the upper bound, prefer
+        // the closest gap below it; otherwise use best-fit to keep big gaps whole.
+        if max_end is .Some(_) {
+            if best is .None || hi > best_size {
+                best = .Some(i)
+                best_size = hi
+            }
+        } else if best is .None || avail < best_size {
+            best = .Some(i)
+            best_size = avail
+        }
+    }
+    best
+}
+
+priv fn consume_span(mut free: Vec<Span>, gap_i: u64, start_pc: u64, need: u64) {
+    let old_lo = free[gap_i].lo
+    let old_hi = free[gap_i].hi
+    if start_pc == old_lo {
+        free[gap_i] = Span { lo: start_pc + need, hi: old_hi }
+    } else if start_pc + need == old_hi {
+        free[gap_i] = Span { lo: old_lo, hi: start_pc }
+    } else {
+        free[gap_i] = Span { lo: old_lo, hi: start_pc }
+        free.push(Span { lo: start_pc + need, hi: old_hi })
+    }
+}
+
+priv fn pick_nearest_after(free: [Span], need: u64, min_start: u64, max_start: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_lo: u64 = 0
+    for i in 0..free.len() {
+        let lo = std.num.max(free[i].lo, min_start)
+        if lo > max_start || free[i].hi < lo + need { continue }
+        if best is .None || lo < best_lo {
+            best = .Some(i)
+            best_lo = lo
+        }
+    }
+    best
+}
+
+priv fn max_table_start(parts: [Part], a: Atom, reader_pc: u64, table_name: str) -> u64 {
+    let off: u64 = 0
+    let limit: u64 = 65536
+    for j in a.start..a.end {
+        if parts[j].kind is .PcRead && parts[j].target == table_name {
+            let span = if parts[j].offset > 0 { parts[j].offset - 1 } else { 0 }
+            let reach = reader_pc + off + 3 + 255
+            let cap = if reach > span { reach - span } else { 0 }
+            limit = std.num.min(limit, cap)
+        }
+        off += length(parts[j])
+    }
+    limit
+}
+
+priv fn place_packed(mut parts: Vec<Part>, layout: Layout) -> Map<str, u64> fails { Fault } {
+    let atoms = split_atoms(parts)
+    let label_owner = Map.new<str, u64>()
+    for idx in 0..atoms.len() {
+        let a = atoms[idx]
+        for j in a.start..a.end {
+            if parts[j].kind is .Label { label_owner.insert(parts[j].target.clone(), idx) }
+        }
+    }
+    let labels = Map.new<str, u64>()
+    let changed = true
+    while changed {
+        changed = false
+        labels.clear()
+        let lengths: Vec<u64> = []
+        let occupied: Vec<Span> = []
+        let placed_pc: Vec<u64> = []
+        let is_placed: Vec<bool> = []
+        for idx in 0..atoms.len() {
+            let a = atoms[idx]
+            let len = atom_length(parts, a)
+            lengths.push(len)
+            placed_pc.push(a.fixed_pc)
+            is_placed.push(a.pinned)
+            if a.pinned && len > 0 {
+                occupied.push(Span { lo: a.fixed_pc, hi: a.fixed_pc + len })
+            }
+        }
+        let free = free_spans(occupied, layout.size)
+        // First constrain any floating table read via PcRead from a pinned atom.
+        for idx in 0..atoms.len() {
+            if !atoms[idx].pinned { continue }
+            let a = atoms[idx]
+            let reader_end = a.fixed_pc + lengths[idx]
+            for j in a.start..a.end {
+                if !(parts[j].kind is .PcRead) { continue }
+                let target_idx = label_owner.get(parts[j].target) ?? fail Fault { message: "unresolved label ${parts[j].target}" }
+                if is_placed[target_idx] { continue }
+                let need = lengths[target_idx]
+                let max_start = max_table_start(parts, a, a.fixed_pc, parts[j].target)
+                let gap_i = pick_nearest_after(free, need, reader_end, max_start) ?? fail Fault { message: "no free ROM gap of $need bytes for ${atoms[target_idx].name}" }
+                let start_pc = std.num.max(free[gap_i].lo, reader_end)
+                placed_pc[target_idx] = start_pc
+                is_placed[target_idx] = true
+                consume_span(mut free, gap_i, start_pc, need)
+            }
+        }
+        // Place remaining floating atoms, grouping any floating PcRead targets right after their reader.
+        for idx in 0..atoms.len() {
+            if is_placed[idx] { continue }
+            let a = atoms[idx]
+            let group: Vec<u64> = [idx]
+            let group_set = Set.new<u64>()
+            group_set.insert(idx)
+            let pinned_limit: Option<u64> = .None
+            let min_start: u64 = 0
+            for j in a.start..a.end {
+                if !(parts[j].kind is .PcRead) { continue }
+                let target_idx = label_owner.get(parts[j].target) ?? fail Fault { message: "unresolved label ${parts[j].target}" }
+                if atoms[target_idx].pinned {
+                    let t_pc = atoms[target_idx].fixed_pc
+                    pinned_limit = match pinned_limit {
+                        .Some(cur) => .Some(std.num.min(cur, t_pc))
+                        .None => .Some(t_pc)
+                    }
+                    let reach = if parts[j].offset > 0 { 256 - parts[j].offset } else { 255 }
+                    if t_pc > reach + 3 {
+                        min_start = std.num.max(min_start, t_pc - reach - 3)
+                    }
+                } else if !is_placed[target_idx] && !group_set.contains(target_idx) {
+                    group.push(target_idx)
+                    group_set.insert(target_idx)
+                }
+            }
+            let total_need: u64 = 0
+            for m in group { total_need += lengths[m] }
+            match pick_gap(free, total_need, pinned_limit, min_start) {
+                .Some(gap_i) => {
+                    let gap = free[gap_i]
+                    let start_pc = if pinned_limit is .Some(limit) {
+                        let hi = std.num.min(gap.hi, limit)
+                        hi - total_need
+                    } else {
+                        std.num.max(gap.lo, min_start)
+                    }
+                    let cursor = start_pc
+                    for m in group {
+                        placed_pc[m] = cursor
+                        is_placed[m] = true
+                        cursor += lengths[m]
+                    }
+                    consume_span(mut free, gap_i, start_pc, total_need)
+                }
+                .None => {
+                    // When no single gap holds a reader and all its floating PC-relative
+                    // tables, place the reader in one gap and each table in a nearby gap
+                    // within 8-bit MOVC displacement reach.
+                    if group.len() == 1 {
+                        fail Fault { message: "no free ROM gap of $total_need bytes for ${a.name}" }
+                    }
+                    let r_len = lengths[idx]
+                    let placed_split = for g_i in 0..free.len() {
+                        let g = free[g_i]
+                        let lo = std.num.max(g.lo, min_start)
+                        let hi = match pinned_limit {
+                            .Some(limit) => std.num.min(g.hi, limit)
+                            .None => g.hi
+                        }
+                        if hi <= lo || hi - lo < r_len { continue }
+                        let r_start = if pinned_limit is .Some(_) { hi - r_len } else { lo }
+                        let trial = free.clone()
+                        consume_span(mut trial, g_i, r_start, r_len)
+                        let t_pcs: Vec<u64> = []
+                        let ok = for k in 1..group.len() {
+                            let m = group[k]
+                            let max_s = max_table_start(parts, a, r_start, atoms[m].name)
+                            match pick_nearest_after(trial, lengths[m], r_start + r_len, max_s) {
+                                .Some(tg_i) => {
+                                    let t_pc = std.num.max(trial[tg_i].lo, r_start + r_len)
+                                    t_pcs.push(t_pc)
+                                    consume_span(mut trial, tg_i, t_pc, lengths[m])
+                                }
+                                .None => break false
+                            }
+                        } else { true }
+                        if ok {
+                            placed_pc[idx] = r_start
+                            is_placed[idx] = true
+                            for k in 1..group.len() {
+                                let m = group[k]
+                                placed_pc[m] = t_pcs[k - 1]
+                                is_placed[m] = true
+                            }
+                            free = trial
+                            break true
+                        }
+                    } else { false }
+                    if !placed_split {
+                        fail Fault { message: "no free ROM gap of $total_need bytes for ${a.name}" }
+                    }
+                }
+            }
+        }
+        // Assign final PCs for this iteration and collect labels.
+        for idx in 0..atoms.len() {
+            let a = atoms[idx]
+            let pc = placed_pc[idx]
+            for j in a.start..a.end {
+                if parts[j].kind is .Label {
+                    let lbl = parts[j].target.clone()
+                    if labels.contains(lbl) { fail Fault { message: "duplicate label $lbl" } }
+                    labels.insert(lbl, pc)
+                }
+                if layout.wide.contains(pc) {
+                    if parts[j].kind is .Jump | .Call && !parts[j].long {
+                        parts[j].long = true
+                        changed = true
+                    }
+                    if parts[j].kind is .Bytes && parts[j].data.len() == 1 && parts[j].data[0] == 0xe4 {
+                        parts[j].data = [0x74, 0]
+                        changed = true
+                    }
+                }
+                parts[j].pc = pc
+                pc += length(parts[j])
+            }
+        }
+        for p in mut parts {
+            if p.long || p.target.is_empty() || p.kind is .Label { continue }
+            let to = labels.get(p.target) ?? fail Fault { message: "unresolved label ${p.target}" }
+            let next = p.pc + length(p)
+            let fits = match p.kind {
+                .Jump => same_page(next, to) || reachable(next, to)
+                .Call => same_page(next, to)
+                .Branch => reachable(next, to)
+                .PcRead => to == next
+                _ => true
+            }
+            if !fits {
+                p.long = true
+                changed = true
+            }
+        }
+    }
+    labels
+}
+
 priv fn relax(mut parts: Vec<Part>, layout: Layout) -> Map<str, u64> fails { Fault } {
+    if layout.pack { return place_packed(mut parts, layout)? }
     // A short branch that no longer reaches can only grow. Fixed origins
     // may move a later target backwards, so settle addresses before writing.
     let labels = Map.new<str, u64>()
@@ -95,6 +437,7 @@ priv fn relax(mut parts: Vec<Part>, layout: Layout) -> Map<str, u64> fails { Fau
                 .Jump => same_page(next, to) || reachable(next, to)
                 .Call => same_page(next, to)
                 .Branch => reachable(next, to)
+                .PcRead => to == next
                 _ => true
             }
             if !fits {
@@ -106,11 +449,23 @@ priv fn relax(mut parts: Vec<Part>, layout: Layout) -> Map<str, u64> fails { Fau
     labels
 }
 
-priv fn encode(p: Part, to: u64, layout: Layout) -> Vec<u64> {
+priv fn encode(p: Part, to: u64, layout: Layout) -> Vec<u64> fails { Fault } {
     match p.kind {
-        .Origin | .Label => []
+        .Origin | .Float | .Label => []
         .Table | .Bytes => p.data.clone()
         .Address => [0x90, to >> 8, to & 255]
+        .PcRead => {
+            let next = p.pc + length(p)
+            if to < next {
+                fail Fault { message: "PC-relative table ${p.target} at 0x${hex(to, 4)} precedes MOVC at 0x${hex(next, 4)}" }
+            }
+            let disp = to - next
+            let span = if p.offset > 0 { p.offset - 1 } else { 0 }
+            if disp + span > 255 {
+                fail Fault { message: "PC-relative table ${p.target} exceeds 8-bit range (displacement $disp, length ${p.offset})" }
+            }
+            if p.long { [0x24, disp, 0x83] } else { [0x83] }
+        }
         .Call | .Jump => {
             let call = p.kind is .Call
             if p.long {
@@ -157,7 +512,7 @@ priv fn link(mut parts: Vec<Part>, layout: Layout) -> Image fails { Fault } {
     let data: u64 = 0
     let owner = "reset"
     for p in parts {
-        if p.kind is .Origin { continue }
+        if p.kind is .Origin | .Float { continue }
         if p.kind is .Label {
             if !p.target.starts_with(".") {
                 owner = p.target.clone()
@@ -166,17 +521,21 @@ priv fn link(mut parts: Vec<Part>, layout: Layout) -> Image fails { Fault } {
             continue
         }
         if length(p) == 0 { continue }
-        let to: u64 = if p.target.is_empty() { 0 } else { (labels.get(p.target) ?? fail Fault { message: "missing target" }) + p.offset }
+        let to: u64 = if p.target.is_empty() { 0 }
+            else if p.kind is .PcRead { labels.get(p.target) ?? fail Fault { message: "missing target" } }
+            else { (labels.get(p.target) ?? fail Fault { message: "missing target" }) + p.offset }
         if to >= layout.size { fail Fault { message: "$owner refers outside the ROM" } }
-        let bytes = encode(p, to, layout)
+        let bytes = encode(p, to, layout)?
         let pc = p.pc
         let table = p.kind is .Table
         report.push("  ${hex(pc, 4)}  ")
         for byte in bytes {
-            // A relaxed conditional is a branch, a skip and a long jump.
-            // The debugger needs a separate PC for each of the three.
-            if p.kind is .Branch && p.long &&
-                (pc == p.pc + p.data.len() + 1 || pc == p.pc + p.data.len() + 3) {
+            // A relaxed conditional is a branch, a skip and a long jump;
+            // a displaced PC-relative read is an ADD followed by MOVC.
+            // The debugger and listing verifier need a separate PC for each.
+            if (p.kind is .Branch && p.long &&
+                (pc == p.pc + p.data.len() + 1 || pc == p.pc + p.data.len() + 3)) ||
+                (p.kind is .PcRead && p.long && pc == p.pc + 2) {
                 report.push("line ${p.line}\n  ${hex(pc, 4)}  ")
             }
             if pc >= layout.size { fail Fault { message: "$owner exceeds the ${layout.size}-byte ROM" } }

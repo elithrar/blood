@@ -11,6 +11,25 @@ priv fn multiply(mut g: Generator, dst: Value, left: Value, right: Value) fails 
     let a = stable_operand(mut g, left)?
     let b = stable_operand(mut g, right)?
     if dst.width == 1 {
+        if g.wrap {
+            let x = byte_at(a, 0)
+            let y = byte_at(b, 0)
+            let factor: u64 = if y >= IMM { y - IMM } else if x >= IMM { x - IMM } else { 0 }
+            let src: u64 = if y >= IMM { x } else { y }
+            if factor == 2 {
+                load(mut g, src)?
+                emit(mut g, [0x25, ACC])
+                store(mut g, dst.addr)?
+                return
+            }
+            if factor == 16 {
+                load(mut g, src)?
+                emit(mut g, [0xc4])
+                emit(mut g, [0x54, 0xf0])
+                store(mut g, dst.addr)?
+                return
+            }
+        }
         move_byte(mut g, BREG, byte_at(b, 0))?
         load(mut g, byte_at(a, 0))?
         emit(mut g, [0xa4])
@@ -197,6 +216,13 @@ priv fn shift(mut g: Generator, dst: Value, left: Value, amount: Value, up: bool
         let n = amount.addr - IMM
         if !g.wrap && n >= bits { fail problem(g, "shift exceeds operand width") }
         n %= bits
+        if dst.width == 1 && n == 4 {
+            load(mut g, byte_at(left, 0))?
+            emit(mut g, [0xc4])
+            emit(mut g, [0x54, if up { 0xf0 } else { 0x0f }])
+            store(mut g, dst.addr)?
+            return
+        }
         // Fold whole-byte moves, taking a copy when input and output alias.
         if n >= 8 {
             let saved = copy_value(mut g, left)?

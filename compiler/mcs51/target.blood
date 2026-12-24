@@ -37,6 +37,7 @@ priv struct Generator {
     priv serial: u64 = 0
     priv owner: str = ""
     priv start: str = "main"
+    priv unit_name: str = ""
     priv constants: Map<str, Value> = Map.new()
     priv fields: Map<str, Value> = Map.new()
     priv functions: Map<str, Routine> = Map.new()
@@ -63,7 +64,8 @@ priv fn byte_at(v: Value, i: u64) -> u64 {
 }
 
 priv fn problem(g: Generator, why: str) -> Fault {
-    Fault { message: "line ${g.line} (${g.owner}): $why" }
+    let where = if g.unit_name.is_empty() { "line ${g.line}" } else { "${g.unit_name}:${g.line}" }
+    Fault { message: "$where (${g.owner}): $why" }
 }
 
 priv fn line_of(g: Generator, offset: u32) -> u64 {
@@ -93,6 +95,10 @@ priv fn origin(mut g: Generator, pc: u64) {
     g.parts.push(Part { kind: .Origin, data: [pc], line: g.line })
 }
 
+priv fn float_section(mut g: Generator) {
+    g.parts.push(Part { kind: .Float, line: g.line })
+}
+
 priv fn transfer(mut g: Generator, kind: Kind, name: str) {
     g.parts.push(Part { kind, target: name.clone(), line: g.line })
 }
@@ -104,6 +110,7 @@ priv fn branch(mut g: Generator, bytes: Vec<u64>, to: str) {
 priv fn type_name(tree: blood.Surface, id: blood.SurfaceTyId) -> str {
     match tree.types[id.index()].kind {
         .Path { name, .. } => name.clone()
+        .Slice { elem } => "[${type_name(tree, elem)}]"
         .Unit => "()"
         _ => ""
     }
@@ -188,7 +195,7 @@ priv fn binding(g: Generator, prefix: str, addr: u64, width: u64) -> Value fails
     result
 }
 
-priv fn configure(tree: blood.Surface, mut g: Generator) fails { Fault } {
+priv fn configure_unit(tree: blood.Surface, mut g: Generator) fails { Fault } {
     for item in tree.items {
         g.line = line_of(g, item.span.lo)
         g.owner = item.name.clone()
@@ -233,6 +240,7 @@ priv fn configure(tree: blood.Surface, mut g: Generator) fails { Fault } {
             else if name == "MCS51_ROM_SIZE" { g.layout.size = n }
             else if name == "MCS51_EXPLICIT" { g.layout.explicit = n == 1 }
             else if name == "MCS51_BIG_ENDIAN" { g.layout.big_endian = n == 1 }
+            else if name == "MCS51_PACK" { g.layout.pack = n == 1 }
             else if name == "MCS51_TABLE_CURSOR" {
                 if n >= 8 { fail problem(g, "table cursor must be a register number 0..7") }
                 g.layout.table_cursor = .Some(REG + n)
@@ -243,6 +251,9 @@ priv fn configure(tree: blood.Surface, mut g: Generator) fails { Fault } {
             else { g.constants.insert(name.clone(), immediate(n, scalar_width(tree, ty)?)) }
         }
     }
+}
+
+priv fn validate_layout(mut g: Generator) fails { Fault } {
     if g.layout.model != 8051 && g.layout.model != 8052 { fail Fault { message: "select MCS51_MODEL 8051 or 8052" } }
     if !g.layout.explicit && g.layout.table_cursor is .Some(_) { fail Fault { message: "table cursor requires explicit registers" } }
     if g.layout.scratch < 0x30 || g.layout.scratch > g.layout.stack || g.layout.stack > 0x7d {

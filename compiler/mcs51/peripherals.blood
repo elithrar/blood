@@ -12,6 +12,9 @@ priv fn check_service(tree: blood.Surface, g: Generator, item: blood.SurfaceItem
         "xread" => "(u16) -> u8"
         "xwrite" => "(u16, u8) -> ()"
         "code_byte" => "(u16, u8) -> u8"
+        "pc_byte" => "([u8], u8) -> u8"
+        "table_address" => "([u8]) -> u16"
+        "word_table_address" => "([u16]) -> u16"
         "delay_cycle" | "complete_interrupt" => "() -> ()"
         "multiply" | "divmod" | "exchange" => "(mut u8, mut u8) -> ()"
         "add_flags" | "add_carry" | "sub_borrow" => "(u8, u8) -> u8"
@@ -63,6 +66,15 @@ priv fn compare_bytes(g: Generator, a: Value, b: Value) -> Vec<u64> fails { Faul
 priv fn operation(tree: blood.Surface, mut g: Generator, member: str, args: [blood.SurfaceArg]) -> Value fails { Fault } {
     let count = args.len()
     let acc = Value { addr: ACC }
+    if member == "table_address" || member == "word_table_address" {
+        if count != 1 { fail problem(g, "MCS51.$member takes one ROM table") }
+        let table = source_path(tree, args[0].value)?
+        let desc = g.arrays.get(table) ?? fail problem(g, "unknown ROM table '$table'")
+        let want: u64 = if member == "word_table_address" { 2 } else { 1 }
+        if desc.width != want { fail problem(g, "ROM table '$table' has the wrong element width for MCS51.$member") }
+        transfer(mut g, .Address, table)
+        return Value { addr: DPL, width: 2 }
+    }
     let page = member == "page_read" || member == "page_write"
     if page || member == "xread" || member == "xwrite" || member == "code_byte" {
         let read = member == "xread" || member == "page_read"
@@ -95,6 +107,16 @@ priv fn operation(tree: blood.Surface, mut g: Generator, member: str, args: [blo
         return acc
     }
     if !g.layout.explicit { fail problem(g, "MCS51.$member requires the explicit register ABI") }
+    if member == "pc_byte" {
+        if count != 2 { fail problem(g, "MCS51.pc_byte takes a byte table and offset") }
+        let table = source_path(tree, args[0].value)?
+        let desc = g.arrays.get(table) ?? fail problem(g, "unknown ROM table '$table'")
+        if desc.width != 1 { fail problem(g, "MCS51.pc_byte requires a byte table") }
+        let offset = value_in(tree, mut g, args[1].value, 1)?
+        load(mut g, offset.addr)?
+        g.parts.push(Part { kind: .PcRead, target: table.clone(), offset: desc.addr, line: g.line })
+        return acc
+    }
     if count == 0 {
         if member == "delay_cycle" { emit(mut g, [0]); return unit() }
         if member == "complete_interrupt" { emit(mut g, [0x32]); return unit() }

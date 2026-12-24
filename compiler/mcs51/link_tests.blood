@@ -3,7 +3,7 @@ namespace blood.mcs51;
 test "MCS-51 page of the following instruction selects the call bank" {
     let p = Part { kind: .Call, pc: 0x7fe }
     let layout = Layout {}
-    let bytes = encode(p, 0x806, layout)
+    let bytes = encode(p, 0x806, layout)?
     assert bytes[0] == 0x11
     assert bytes[1] == 6
     assert same_page(0x800, 0x806)

@@ -157,6 +157,121 @@ priv fn statement(tree: blood.Surface, mut g: Generator, id: blood.SurfaceExprId
     terminal
 }
 
+priv fn pattern_values(tree: blood.Surface, g: Generator, pat_id: blood.SurfacePatId, width: u64) -> Option<Vec<Value>> fails { Fault } {
+    match tree.pats[pat_id.index()].kind {
+        .Wildcard => .None
+        .Lit { spelling } => {
+            let v = literal(spelling)?
+            .Some([Value { addr: v.addr, width: std.num.max(width, v.width) }])
+        }
+        .Name { path } => {
+            let c = g.constants.get(path) ?? fail problem(g, "match pattern '$path' must be a literal, constant or _")
+            .Some([Value { addr: c.addr, width: std.num.max(width, c.width) }])
+        }
+        .Or { alts } => {
+            let out: Vec<Value> = []
+            for alt in alts {
+                let .Some(vals) = pattern_values(tree, g, alt, width)? else { return .None }
+                for v in vals { out.push(v) }
+            }
+            .Some(out)
+        }
+        _ => fail problem(g, "unsupported match pattern on the MCS-51 target")
+    }
+}
+
+priv fn match_scrutinee(tree: blood.Surface, mut g: Generator, scrutinee: blood.SurfaceExprId) -> Value fails { Fault } {
+    if simple(tree, g, scrutinee)? is .Some(v) {
+        if g.layout.explicit || v.addr >= IMM || bank(v.addr) || indirect(v.addr) ||
+            (v.addr >= g.layout.scratch && v.addr + v.width <= g.next) {
+            return v
+        }
+        return copy_value(mut g, v)?
+    }
+    value(tree, mut g, scrutinee)?
+}
+
+priv fn test_match_pattern(tree: blood.Surface, mut g: Generator, scrut: Value, arm: blood.SurfaceArm, next_arm: str) -> bool fails { Fault } {
+    let vals_opt = pattern_values(tree, g, arm.pat, scrut.width)?
+    match vals_opt {
+        .None => {
+            if arm.guard is .Some(guard_expr) {
+                condition(tree, mut g, guard_expr, false, next_arm)?
+                return false
+            }
+            true
+        }
+        .Some(vals) => {
+            if vals.len() == 1 {
+                compare(mut g, .Eq, scrut, vals[0], false, next_arm)?
+            } else {
+                let matched = fresh(mut g)
+                for i in 0..vals.len() {
+                    let last_alt = i + 1 == vals.len()
+                    if last_alt {
+                        compare(mut g, .Eq, scrut, vals[i], false, next_arm)?
+                    } else {
+                        let try_next = fresh(mut g)
+                        compare(mut g, .Eq, scrut, vals[i], false, try_next)?
+                        transfer(mut g, .Jump, matched)
+                        mark(mut g, try_next)
+                    }
+                }
+                mark(mut g, matched)
+            }
+            if arm.guard is .Some(guard_expr) {
+                condition(tree, mut g, guard_expr, false, next_arm)?
+            }
+            false
+        }
+    }
+}
+
+priv fn match_statement(tree: blood.Surface, mut g: Generator, scrutinee: blood.SurfaceExprId, arms: [blood.SurfaceArm], last: bool) -> bool fails { Fault } {
+    if arms.is_empty() { fail problem(g, "empty match expression") }
+    let scrut = match_scrutinee(tree, mut g, scrutinee)?
+    let done = fresh(mut g)
+    let need_done = false
+    let all_terminal = true
+    let has_default = for i in 0..arms.len() {
+        let arm = arms[i]
+        let next_arm = fresh(mut g)
+        let is_default = test_match_pattern(tree, mut g, scrut, arm, next_arm)?
+        let term = statement(tree, mut g, arm.body, last)?
+        if !term {
+            all_terminal = false
+            if !is_default && i + 1 < arms.len() {
+                transfer(mut g, .Jump, done)
+                need_done = true
+            }
+        }
+        if is_default { break true }
+        mark(mut g, next_arm)
+    } else { false }
+    if need_done { mark(mut g, done) }
+    all_terminal && has_default
+}
+
+priv fn match_value(tree: blood.Surface, mut g: Generator, dst: Value, scrutinee: blood.SurfaceExprId, arms: [blood.SurfaceArm]) fails { Fault } {
+    if arms.is_empty() { fail problem(g, "empty match expression") }
+    let scrut = match_scrutinee(tree, mut g, scrutinee)?
+    let done = fresh(mut g)
+    let need_done = false
+    for i in 0..arms.len() {
+        let arm = arms[i]
+        let next_arm = fresh(mut g)
+        let is_default = test_match_pattern(tree, mut g, scrut, arm, next_arm)?
+        evaluate(tree, mut g, dst, arm.body)?
+        if !is_default && i + 1 < arms.len() {
+            transfer(mut g, .Jump, done)
+            need_done = true
+        }
+        if is_default { break }
+        mark(mut g, next_arm)
+    }
+    if need_done { mark(mut g, done) }
+}
+
 priv fn emit_statement(tree: blood.Surface, mut g: Generator, id: blood.SurfaceExprId, last: bool) -> bool fails { Fault } {
     let expr = tree.exprs[id.index()]
     g.line = line_of(g, expr.span.lo)
@@ -221,6 +336,9 @@ priv fn emit_statement(tree: blood.Surface, mut g: Generator, id: blood.SurfaceE
                 return first && second
             }
             mark(mut g, skip)
+        }
+        .Match { scrutinee, arms } => {
+            return match_statement(tree, mut g, scrutinee, arms, last)?
         }
         .While { cond, body } => {
             let start = fresh(mut g)

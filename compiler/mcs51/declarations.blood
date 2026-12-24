@@ -84,6 +84,7 @@ priv fn tables(tree: blood.Surface, mut g: Generator) fails { Fault } {
         g.owner = item.name.clone()
         g.line = line_of(g, item.span.lo)
         if address(g, item.name) is .Some(at) { origin(mut g, at) }
+        else if g.layout.pack { float_section(mut g) }
         mark(mut g, item.name)
         let data: Vec<u64> = []
         if g.strings.lookup(item.name) is .Some(text) {
@@ -140,7 +141,7 @@ priv fn width_of(tree: blood.Surface, g: Generator, id: blood.SurfaceExprId) -> 
             let array = g.arrays.lookup(name) ?? fail problem(g, "expected an immutable table")
             array.width
         }
-        .DotCall { member, .. } => if member == "to_u32" { 4 } else if member == "to_u16" { 2 } else { 1 }
+        .DotCall { member, .. } => if member == "to_u32" { 4 } else if member == "to_u16" || member == "table_address" || member == "word_table_address" { 2 } else { 1 }
         .Call { callee, .. } => {
             let name = source_path(tree, callee)?
             let entry = g.functions.lookup(name) ?? fail problem(g, "unknown function '$name'")
@@ -152,6 +153,11 @@ priv fn width_of(tree: blood.Surface, g: Generator, id: blood.SurfaceExprId) -> 
             std.num.max(width_of(tree, g, lhs)?, width_of(tree, g, rhs)?)
         }
         .Unary { operand, .. } => width_of(tree, g, operand)?
+        .If { then_branch, .. } => width_of(tree, g, then_branch)?
+        .Match { arms, .. } => {
+            if arms.is_empty() { fail problem(g, "empty match expression") }
+            width_of(tree, g, arms[0].body)?
+        }
         _ => fail problem(g, "cannot infer the size of this value")
     }
 }

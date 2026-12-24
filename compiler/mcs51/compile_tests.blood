@@ -255,3 +255,75 @@ test "MCS-51 checks bus signatures and manages a hardware reset entry" {
     assert rejected("namespace io;\npub service MCS51 { fn xread(address: u16) -> u16 }\npub fn reset() {}", "expected MCS51.xread")
     assert rejected("namespace io;\npub fn main() {}\npub fn reset() {}", "either main or reset")
 }
+
+test "MCS-51 lowers match on u8 to CJNE chains and supports or-patterns, constants and value matches" {
+    let source = "namespace io;\npub const MCS51_EXPLICIT: bool = true\npub const MCS51_ROM_SIZE: u32 = 256\npub const W_TEN: u8 = 10\npub struct Device { pub acc: u8, pub out: u8 }\npub const SFR_acc: u8 = 0xe0\npub const SFR_out: u8 = 0x90\npub fn done(mut hw: Device) { hw.out = hw.acc }\npub fn reset(mut hw: Device) {\n match hw.acc {\n  W_TEN => { hw.acc = 1\n return done(mut hw) }\n  20 | 29 => { hw.acc = 2\n return done(mut hw) }\n  _ => return done(mut hw)\n }\n}"
+    let image = compile(source)?
+    // CJNE A,#10, CJNE A,#20, CJNE A,#29 preserve A without XORing it.
+    assert image.listing.contains("B4 0A ")
+    assert image.listing.contains("B4 14 ")
+    assert image.listing.contains("B4 1D ")
+    assert !image.listing.contains("64 0A")
+    let val_src = "namespace io;\npub const MCS51_ROM_SIZE: u32 = 256\npub struct Device { pub sel: u8, pub out: u8 }\npub const IRAM_sel: u8 = 0x20\npub const SFR_out: u8 = 0x90\npub fn main(mut hw: Device) {\n hw.out = match hw.sel {\n  1 => 11\n  2 => 22\n  _ => 33\n }\n}"
+    let val_img = compile(val_src)?
+    assert val_img.listing.contains("75 90 0B")
+    assert val_img.listing.contains("75 90 16")
+    assert val_img.listing.contains("75 90 21")
+}
+
+test "MCS-51 resolves symbolic PC-relative tables and fails closed out of range" {
+    let source = "namespace io;\npub const MCS51_EXPLICIT: bool = true\npub const MCS51_ROM_SIZE: u32 = 512\npub service MCS51 { fn pc_byte(table: [u8], offset: u8) -> u8 }\npub struct Device { pub acc: u8, pub aux: u8 }\npub const SFR_acc: u8 = 0xe0\npub const SFR_aux: u8 = 0xf0\npub const AT_reset: u16 = 0x20\npub const AT_done: u16 = 0x40\npub const AT_W3: u16 = 0x30\npub const W3: [u8; 3] = [0x00, 0x55, 0xaa]\npub fn reset(mut hw: Device) needs { MCS51 } {\n hw.acc = MCS51.pc_byte(W3, hw.aux)\n return done(mut hw)\n}\npub fn done(mut hw: Device) { return done(mut hw) }"
+    let image = compile(source)?
+    // MOV A,B at 0020 (2B), ADD A,#disp at 0022 (2B), MOVC at 0024 (1B) -> next PC is 0025; disp = 0x30 - 0x25 = 0x0B.
+    assert image.rom[0x20] == 0xe5 && image.rom[0x21] == 0xf0
+    assert image.rom[0x22] == 0x24 && image.rom[0x23] == 0x0b
+    assert image.rom[0x24] == 0x83
+    assert image.listing.contains("0024  83 -> W3 line 13")
+    // Table preceding MOVC fails closed.
+    let before = "namespace io;\npub const MCS51_EXPLICIT: bool = true\npub const MCS51_ROM_SIZE: u32 = 512\npub service MCS51 { fn pc_byte(table: [u8], offset: u8) -> u8 }\npub struct Device { pub acc: u8 }\npub const SFR_acc: u8 = 0xe0\npub const AT_reset: u16 = 0x40\npub const AT_W3: u16 = 0x20\npub const W3: [u8; 3] = [1, 2, 3]\npub fn reset(mut hw: Device) needs { MCS51 } { hw.acc = MCS51.pc_byte(W3, hw.acc) }"
+    assert rejected(before, "precedes MOVC")
+    // Table past 8-bit reach fails closed.
+    let far = "namespace io;\npub const MCS51_EXPLICIT: bool = true\npub const MCS51_ROM_SIZE: u32 = 512\npub service MCS51 { fn pc_byte(table: [u8], offset: u8) -> u8 }\npub struct Device { pub acc: u8 }\npub const SFR_acc: u8 = 0xe0\npub const AT_reset: u16 = 0x10\npub const AT_W3: u16 = 0x140\npub const W3: [u8; 3] = [1, 2, 3]\npub fn reset(mut hw: Device) needs { MCS51 } { hw.acc = MCS51.pc_byte(W3, hw.acc) }"
+    assert rejected(far, "exceeds 8-bit range")
+}
+
+test "MCS-51 loads symbolic table addresses directly into DPTR and packs unpinned code into ROM gaps" {
+    let source = "namespace io;\npub const MCS51_EXPLICIT: bool = true\npub const MCS51_PACK: bool = true\npub const MCS51_ROM_SIZE: u32 = 256\npub service MCS51 { fn pc_byte(table: [u8], offset: u8) -> u8\nfn table_address(table: [u8]) -> u16 }\npub struct Device { pub acc: u8, pub aux: u8, pub dptr: u16 }\npub const SFR_acc: u8 = 0xe0\npub const SFR_aux: u8 = 0xf0\npub const SFR_dptr: u8 = 0x82\npub const AT_reset: u16 = 0x10\npub const AT_PINNED: u16 = 0x30\npub const PINNED: [u8; 4] = [9, 8, 7, 6]\npub const FLOAT_W: [u8; 3] = [0x00, 0x55, 0xaa]\npub fn reset(mut hw: Device) needs { MCS51 } {\n hw.dptr = MCS51.table_address(PINNED)\n return helper(mut hw)\n}\npub fn helper(mut hw: Device) needs { MCS51 } {\n hw.acc = MCS51.pc_byte(FLOAT_W, hw.aux)\n return reset(mut hw)\n}"
+    let image = compile(source)?
+    // MOV DPTR,#0030 directly into DPTR with no scratch moves.
+    assert image.listing.contains("90 00 30 -> PINNED line 16")
+    // helper + FLOAT_W are packed together into the free gap before 0x30 or after 0x34, with valid PcRead.
+    assert image.listing.contains("-> FLOAT_W line 20")
+    assert image.rom[0x30] == 9 && image.rom[0x33] == 6
+}
+
+test "MCS-51 compiles multi-file source units and optimizes nibble shifts and wrapping byte multiplies" {
+    let u1 = SourceUnit {
+        name: "device.blood",
+        source: "namespace io;\npub const MCS51_ROM_SIZE: u32 = 256\npub struct Device { pub x: u8 }\npub const IRAM_x: u8 = 0x20\n"
+    }
+    let u2 = SourceUnit {
+        name: "main.blood",
+        source: "namespace io;\n@overflow(wrap)\npub fn main(mut hw: Device) {\n hw.x = hw.x << 4\n hw.x = hw.x >> 4\n hw.x = hw.x * 2\n hw.x = hw.x * 16\n}\n"
+    }
+    let image = compile_units([u1, u2])?
+    assert image.listing.contains("C4 line 4")
+    assert image.listing.contains("54 F0 line 4")
+    assert image.listing.contains("C4 line 5")
+    assert image.listing.contains("54 0F line 5")
+    assert image.listing.contains("25 E0 line 6")
+    assert image.listing.contains("C4 line 7")
+    assert !image.listing.contains("A4 line")
+}
+
+test "MCS-51 packs floating PC-relative tables across nearby ROM holes when no single gap fits both" {
+    let barrier_a = "[0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa]"
+    let barrier_b = "[0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb]"
+    let source = "namespace io;\npub const MCS51_EXPLICIT: bool = true\npub const MCS51_PACK: bool = true\npub const MCS51_ROM_SIZE: u32 = 256\npub service MCS51 { fn pc_byte(table: [u8], offset: u8) -> u8 }\npub struct Device { pub acc: u8, pub aux: u8 }\npub const SFR_acc: u8 = 0xe0\npub const SFR_aux: u8 = 0xf0\npub const AT_reset: u16 = 0x0003\npub const AT_BARRIER_0: u16 = 0x0010\npub const BARRIER_0: [u8; 32] = $barrier_a\npub const AT_BARRIER_1: u16 = 0x0044\npub const BARRIER_1: [u8; 16] = $barrier_b\npub const AT_BARRIER_2: u16 = 0x0060\npub const BARRIER_2: [u8; 160] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]\npub fn reset(mut hw: Device) needs { MCS51 } { return read_split(mut hw) }\npub fn read_split(mut hw: Device) needs { MCS51 } {\n match hw.acc {\n  1 => { hw.acc = MCS51.pc_byte(T1, hw.aux)\n return reset(mut hw) }\n  _ => { hw.acc = MCS51.pc_byte(T2, hw.aux)\n return reset(mut hw) }\n }\n}\npub const T1: [u8; 6] = [1, 2, 3, 4, 5, 6]\npub const T2: [u8; 6] = [7, 8, 9, 10, 11, 12]\n"
+    let image = compile(source)?
+    // Gaps are 0030..0044 (20B) and 0054..0060 (12B); reader (~17B) lands in 0030..0044 and T1+T2 (12B) in 0054..0060.
+    assert image.listing.contains("0030  read_split")
+    assert image.listing.contains("0054  T1")
+    assert image.listing.contains("005A  T2")
+}
+

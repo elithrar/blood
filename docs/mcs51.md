@@ -64,17 +64,22 @@ pub fn main(mut hw: Device) {
 Here `hw.port` is P1 and `hw.ticks` is an internal RAM byte. The compiler
 resolves a `Device` parameter to those addresses at compile time. It costs
 no RAM or argument-passing instructions. Functions can also take ordinary
-unsigned arguments and return a scalar. Use a single checked `.blood` file
-in its own package. The driver runs normal Blood checking before lowering
-the parsed source through the [instruction selector and absolute linker](../compiler/mcs51/).
-A changed or rejected source file fails the build.
+unsigned arguments and return a scalar. Place one or more checked `.blood`
+files in the firmware package; `blood build --target mcs51` checks and lowers
+every sibling `.blood` source unit in the entry's directory (excluding
+`package.blood`, `workspace.blood` and `*_tests.blood`) through the
+[instruction selector and absolute linker](../compiler/mcs51/). A changed or
+rejected source file fails the build.
 
 The supported subset includes `bool`, `u8`, `u16`, `u32`, assignments, locals,
-calls, comparisons, short-circuit conditions, `if`, `while`, integer operations
-and conversions. Prefer explicit widths on locals, literals and conversions.
+calls, comparisons, short-circuit conditions, `if`, `match` (with literals,
+constants, `|`, `_` and guards), `while`, integer operations and conversions.
+Prefer explicit widths on locals, literals and conversions.
 Checked overflow, invalid shifts, bounds failures and divide by zero enter
 a local trap loop. `@overflow(wrap)` selects modular arithmetic and masked
-shift counts. Division by zero still traps.
+shift counts. Constant nibble shifts (`<< 4` / `>> 4`) and wrapping byte
+multiplies by 2 or 16 lower to `ADD A,ACC` or `SWAP A` without touching `B`.
+Division by zero still traps.
 
 Use ordinary `/` and `%` for unsigned division. With a nonzero byte divisor,
 `DIV AB` handles the high byte and supplies the remainder for the remaining
@@ -103,6 +108,7 @@ flash. A scalar constant can use a literal or an earlier constant.
 | `MCS51_MODEL: u16` | 8051 by default. 8052 adds Timer 2 SFRs, its vector and upper stack RAM. |
 | `MCS51_EXTRA_SFR: [u8; N]` | Additional vendor register addresses from 80h to FFh. The board defines their behavior. |
 | `MCS51_ROM_SIZE: u32` | Image capacity in bytes, at most 65,536. |
+| `MCS51_PACK: bool` | When `true`, place unpinned functions and ROM tables into free gaps around `AT_` regions, keeping PC-relative tables near their readers. |
 | `IRAM_name: u8` | Direct internal RAM address for a scalar field. |
 | `SFR_name: u8` | Peripheral byte address. Compiler scratch registers are reserved in managed code. |
 | `BIT_name: u8` | Bit address for a boolean. 00h–7Fh map to bits in RAM 20h–2Fh. Higher addresses select bit-addressable SFRs. |
@@ -134,6 +140,8 @@ pub service MCS51 {
     fn xread(address: u16) -> u8
     fn xwrite(address: u16, data: u8)
     fn code_byte(base: u16, offset: u8) -> u8
+    fn table_address(table: [u8]) -> u16
+    fn word_table_address(table: [u16]) -> u16
 }
 
 pub fn reset() needs { MCS51 } {
@@ -162,26 +170,27 @@ addresses constrain transfer encodings for fixed layouts. Long sites can
 also retain a two-byte immediate zero load. `MCS51_TABLE_CURSOR` names
 a scratch register for a 256-word flash table indexed by a byte.
 
-For a nearby code table, declare `fn code_after_pc(offset: u8) -> u8` in
-`MCS51`. In explicit mode, `hw.acc = MCS51.code_after_pc(hw.acc)` emits
-one `MOVC A,@A+PC` (83h) when `hw.acc` is bound to ACC. It replaces A with
-the byte at the address **after** the instruction plus the unsigned value
-of A. DPTR and carry are preserved. A register operand such as R7 adds
-a load into A before the read.
+For a nearby code table, prefer symbolic `fn pc_byte(table: [u8], offset: u8) -> u8`
+in `MCS51`. In explicit mode, `hw.acc = MCS51.pc_byte(WEIGHTS, hw.aux)` loads
+the offset into `A`, emits `ADD A,#disp` when the table does not immediately
+follow `MOVC` (omitting `ADD` when adjacent), and emits `MOVC A,@A+PC` (83h).
+The linker computes `disp` after branch relaxation and rejects any table that
+precedes `MOVC` or exceeds 8-bit reach (`disp + table.len - 1 > 255`). DPTR
+stays untouched. Raw `fn code_after_pc(offset: u8) -> u8` remains available
+for manual displacement control.
 
-At 00FFh, offsets 0 and 255 read 0100h and 01FFh. Count any intervening
-instructions in that offset, including jumps over the table. Verify the
-final distances in the listing when a branch changes size. Use
-`code_byte(base, offset)` for a table addressed through DPTR.
+Use `MCS51.table_address(TABLE)` or `MCS51.word_table_address(TABLE)` to load
+a linked ROM symbol's 16-bit address (emitting `MOV DPTR,#TABLE` directly when
+assigned to `hw.code_base`), or `code_byte(base, offset)` for DPTR-indexed reads.
 
 ## Limits and checks
 
 This is a freestanding source subset. It has no heap, general string
-runtime, generics, multi-file linking, runtime contracts, failure rows,
-host libraries, inline assembly or host link flags. Only `build` dispatches
-to this backend. The LLVM target profiles and `blood run` continue to
-describe host, native and Wasm targets. Vendor peripherals, banking above
-64 KiB and non-classic cycle timings need separate device support.
+runtime, generics, runtime contracts, failure rows, host libraries, inline
+assembly or host link flags. Only `build` dispatches to this backend. The
+LLVM target profiles and `blood run` continue to describe host, native and
+Wasm targets. Vendor peripherals, banking above 64 KiB and non-classic cycle
+timings need separate device support.
 
 Run `blood test compiler/mcs51/` in the compiler checkout. Verify the
 emitted image on the selected simulator or device, including interrupt

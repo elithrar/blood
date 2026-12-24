@@ -144,6 +144,9 @@ priv fn evaluate(tree: blood.Surface, mut g: Generator, dst: Value, id: blood.Su
             evaluate(tree, mut g, dst, other)?
             mark(mut g, done)
         }
+        .Match { scrutinee, arms } => {
+            match_value(tree, mut g, dst, scrutinee, arms)?
+        }
         .Block { stmts, tail } => {
             for stmt in stmts { statement(tree, mut g, stmt, false)? }
             let last = tail ?? fail problem(g, "expected value at end of block")

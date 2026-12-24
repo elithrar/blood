@@ -1,6 +1,25 @@
 namespace blood.mcs51;
 
-priv fn vectors(tree: blood.Surface, mut g: Generator) fails { Fault } {
+pub struct SourceUnit {
+    pub name: str
+    pub source: str
+}
+
+priv struct ParsedUnit {
+    priv name: str
+    priv starts: Vec<u64>
+    priv tree: blood.Surface
+}
+
+priv fn line_starts(source: str) -> Vec<u64> {
+    let starts: Vec<u64> = [0]
+    for i in 0..source.len {
+        if source.byte(i) == 10 { starts.push(i + 1) }
+    }
+    starts
+}
+
+priv fn vectors(units: [ParsedUnit], mut g: Generator) fails { Fault } {
     // A normal Blood main is a host root and cannot request a user service
     // without a layer. A hardware reset entry can request MCS51 directly.
     let start = if g.layout.explicit || (!g.functions.contains("main") && g.functions.contains("reset")) { "reset" } else { "main" }
@@ -10,12 +29,15 @@ priv fn vectors(tree: blood.Surface, mut g: Generator) fails { Fault } {
     }
     g.start = start.clone()
     g.line = 0
+    g.unit_name = ""
     transfer(mut g, .Jump, start)
     if g.layout.explicit {
-        for item in tree.items {
-            let addr = vector(item.name)
-            if addr != 0 && item.kind is .Fn { .. } && (address(g, item.name) ?? 0) != addr {
-                fail Fault { message: "explicit interrupt ${item.name} needs AT_${item.name} = 0x${hex(addr, 2)}" }
+        for u in units {
+            for item in u.tree.items {
+                let addr = vector(item.name)
+                if addr != 0 && item.kind is .Fn { .. } && (address(g, item.name) ?? 0) != addr {
+                    fail Fault { message: "explicit interrupt ${item.name} needs AT_${item.name} = 0x${hex(addr, 2)}" }
+                }
             }
         }
         return
@@ -45,6 +67,7 @@ priv fn routine(tree: blood.Surface, mut g: Generator, item: blood.SurfaceItem) 
         }
     }
     let placement = address(g, item.name)
+    let fell_through = false
     if g.layout.explicit && g.parts.len() > 1 {
         let prev = g.parts.len() - 1
         if g.parts[prev].kind is .Jump && g.parts[prev].target == item.name {
@@ -52,12 +75,14 @@ priv fn routine(tree: blood.Surface, mut g: Generator, item: blood.SurfaceItem) 
                 // With fixed origins, only remove the tail jump when its
                 // own PC equals the following function's linked address.
                 g.parts[prev].adjacent_origin = .Some(at)
-            } else {
+            } else if !g.layout.pack {
                 let _ = g.parts.pop() ?? fail problem(g, "missing preceding jump")
+                fell_through = true
             }
         }
     }
     if placement is .Some(at) { origin(mut g, at) }
+    else if g.layout.pack && !fell_through { float_section(mut g) }
     mark(mut g, item.name)
     g.locals.clear()
     g.next = g.low
@@ -106,23 +131,25 @@ priv fn ownership(g: Generator, name: str, domain: str, mut owners: Map<str, str
     }
 }
 
-priv fn check_frames(tree: blood.Surface, g: Generator) fails { Fault } {
+priv fn check_frames(units: [ParsedUnit], g: Generator) fails { Fault } {
     let path = Set.new<str>()
     let depth = Map.new<str, u64>()
     let owners = Map.new<str, str>()
     let largest: u64 = 0
     let second: u64 = 0
-    for item in tree.items {
-        if !(item.kind is .Fn { .. }) { continue }
-        let bytes = check_frame(g, item.name, mut path, mut depth)?
-        if vector(item.name) != 0 || item.name == "reset" || item.name == "main" {
-            let seen = Set.new<str>()
-            ownership(g, item.name, item.name, mut owners, mut seen)?
-        }
-        if vector(item.name) != 0 {
-            let saving = 7 + bytes
-            second = std.num.max(second, std.num.min(largest, saving))
-            largest = std.num.max(largest, saving)
+    for u in units {
+        for item in u.tree.items {
+            if !(item.kind is .Fn { .. }) { continue }
+            let bytes = check_frame(g, item.name, mut path, mut depth)?
+            if vector(item.name) != 0 || item.name == "reset" || item.name == "main" {
+                let seen = Set.new<str>()
+                ownership(g, item.name, item.name, mut owners, mut seen)?
+            }
+            if vector(item.name) != 0 {
+                let saving = 7 + bytes
+                second = std.num.max(second, std.num.min(largest, saving))
+                largest = std.num.max(largest, saving)
+            }
         }
     }
     if g.layout.explicit {
@@ -143,23 +170,47 @@ priv fn check_frames(tree: blood.Surface, g: Generator) fails { Fault } {
     if total > available { fail Fault { message: "call and interrupt stack may exceed $available bytes of internal RAM" } }
 }
 
-/// Compile a self-contained source file which has passed normal Blood checking.
-/// Language-level validation belongs to the driver, target restrictions here.
-pub fn compile(source: str) -> Image fails { Fault } {
-    let tree = blood.parse(source) ?? fail Fault { message: "could not parse the target unit" }
-    let g = Generator {}
-    for i in 0..source.len {
-        if source.byte(i) == 10 { g.starts.push(i + 1) }
+/// Compile one or more checked source units into a single MCS-51 image.
+pub fn compile_units(units: [SourceUnit]) -> Image fails { Fault } {
+    if units.is_empty() { fail Fault { message: "no source files to compile" } }
+    let parsed: Vec<ParsedUnit> = []
+    for u in units {
+        let tree = blood.parse(u.source) ?? fail Fault { message: "could not parse ${if u.name.is_empty() { "the target unit" } else { u.name }}" }
+        parsed.push(ParsedUnit { name: u.name.clone(), starts: line_starts(u.source), tree })
     }
-    configure(tree, mut g)?
-    declare(tree, mut g)?
-    vectors(tree, mut g)?
-    for item in tree.items { routine(tree, mut g, item)? }
-    check_frames(tree, g)?
+    let g = Generator {}
+    for u in parsed {
+        g.unit_name = u.name.clone()
+        g.starts = u.starts.clone()
+        configure_unit(u.tree, mut g)?
+    }
+    validate_layout(mut g)?
+    for u in parsed {
+        g.unit_name = u.name.clone()
+        g.starts = u.starts.clone()
+        declare(u.tree, mut g)?
+    }
+    vectors(parsed, mut g)?
+    for u in parsed {
+        g.unit_name = u.name.clone()
+        g.starts = u.starts.clone()
+        for item in u.tree.items { routine(u.tree, mut g, item)? }
+    }
+    check_frames(parsed, g)?
     if g.trap {
+        if g.layout.pack { float_section(mut g) }
         mark(mut g, ".trap")
         transfer(mut g, .Jump, ".trap")
     }
-    tables(tree, mut g)?
+    for u in parsed {
+        g.unit_name = u.name.clone()
+        g.starts = u.starts.clone()
+        tables(u.tree, mut g)?
+    }
     link(mut g.parts, g.layout)?
+}
+
+/// Compile a single source string for unit tests.
+priv fn compile(source: str) -> Image fails { Fault } {
+    compile_units([SourceUnit { name: "", source: source.clone() }])?
 }
