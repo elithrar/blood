@@ -564,9 +564,12 @@ test "pkg_native_link selects platform-specific manifest sections across targets
     }
 }
 
-test "supported_target_names and unrecognized_target_message match TARGET_PROFILES" {
+test "supported_target_names and unrecognized_target_message match TARGET_PROFILES and include mcs51" {
     let names = supported_target_names()
     assert names.len() == compiler.TARGET_PROFILES.len()
+    let all_names = all_supported_target_names()
+    assert all_names.len() == names.len() + 1u64
+    assert all_names.contains(MCS51_TARGET_NAME)
     let msg = unrecognized_target_message("linux-armv7")
     assert msg.starts_with("unrecognized target 'linux-armv7'\nsupported: ")
     for p in compiler.TARGET_PROFILES {
@@ -576,4 +579,38 @@ test "supported_target_names and unrecognized_target_message match TARGET_PROFIL
         assert Target.parse(sp)?.triple() == p.triple()
     }
     assert msg.contains("x86_64-unknown-linux-musl")
+    assert msg.contains("mcs51")
+}
+
+test "unified BuildTarget API dispatches LLVM and DirectMcs51 targets with consistent capabilities" {
+    // Direct MCS-51 backend
+    let mcs = BuildTarget.parse("mcs51")?
+    assert mcs is BuildTarget.Mcs51
+    assert mcs.backend() is TargetBackend.DirectMcs51
+    assert mcs.llvm() is Option.None
+    assert mcs.canonical_name() == "mcs51" && mcs.short_name() == "mcs51"
+    assert mcs.default_exe_ext() == ".bin"
+    assert mcs.is_cross_from(LINUX_X64)
+    let mcs_caps = mcs.capabilities()
+    assert mcs_caps.exe && !mcs_caps.staticlib && !mcs_caps.cdylib && !mcs_caps.dylib && !mcs_caps.host_export
+    assert !mcs_caps.emit_ir && !mcs_caps.linker_script && !mcs_caps.pgo && !mcs_caps.sanitizers && !mcs_caps.host_runnable
+    assert mcs_caps.bare_metal
+    assert BuildTarget.parse("  mcs51 ")? == mcs
+
+    // Host target capabilities and parse_or_host
+    let host_bt = BuildTarget.parse_or_host("")?
+    assert host_bt == BuildTarget.Llvm { target: host_target() }
+    assert !host_bt.is_cross_from(host_target())
+    let lin_bt = BuildTarget.Llvm { target: LINUX_X64 }
+    assert !lin_bt.is_cross_from(LINUX_X64)
+    assert lin_bt.is_cross_from(MACOS_ARM64)
+    let host_caps = lin_bt.capabilities()
+    assert host_caps.exe && host_caps.staticlib && host_caps.cdylib && host_caps.dylib && host_caps.host_export
+    assert host_caps.emit_ir && !host_caps.linker_script && host_caps.pgo && host_caps.sanitizers && host_caps.host_runnable
+    assert !host_caps.bare_metal
+    assert build_target_run_refusal(lin_bt) is Option.None
+
+    // MCS-51 blood run refusal guides user to build + simulator
+    let mcs_run = build_target_run_refusal(mcs)
+    assert mcs_run is Option.Some(msg) && msg.contains("blood build --target mcs51")
 }

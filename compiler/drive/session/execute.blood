@@ -360,10 +360,21 @@ priv fn qv2_run_with_warnings(mut daemon: Option<DaemonState>, raw_inv: CliInvoc
     let db = raw_inv.db.clone()
     let fmt = raw_inv.format
     let active_store_dir = k2_store_dir(db)
-    if raw_inv.cmd is .Build { entry, out, target, kind, emit_ir, dev, symbols, strip_blame, no_fallback, state_type, emit_header, rt_prefix, lto, pgo, opt, sanitizer } && target == blood.mcs51.TARGET {
-        if !(kind is .Executable) || emit_ir || dev || symbols || strip_blame || no_fallback ||
-            state_type is .Some(_) || emit_header is .Some(_) || rt_prefix != "" || lto is .Some(_) ||
-            pgo is .Some(_) || opt is .Some(_) || !(sanitizer is .None) {
+    if raw_inv.cmd is .Build { entry, out, target, kind, emit_ir, dev, symbols, strip_blame, no_fallback, state_type, emit_header, rt_prefix, lto, pgo, opt, sanitizer } &&
+        (try blood.drive_core.BuildTarget.parse(target)).ok() is .Some(bt) &&
+        bt.backend() is blood.drive_core.TargetBackend.DirectMcs51 {
+        let caps = bt.capabilities()
+        let kind_ok = match kind {
+            blood.drive_core.LinkKind.Executable => caps.exe,
+            blood.drive_core.LinkKind.StaticLib => caps.staticlib,
+            blood.drive_core.LinkKind.CDylib => caps.cdylib,
+            blood.drive_core.LinkKind.Dylib => caps.dylib,
+            blood.drive_core.LinkKind.HostExport => caps.host_export,
+        }
+        if !kind_ok || (emit_ir && !caps.emit_ir) || dev || symbols || strip_blame || no_fallback ||
+            state_type is .Some(_) || (emit_header is .Some(_) && !caps.emit_header) || rt_prefix != "" ||
+            (lto is .Some(_) && !caps.lto) || (pgo is .Some(_) && !caps.pgo) ||
+            (opt is .Some(_) && !caps.opt) || (!(sanitizer is .None) && !caps.sanitizers) {
             return cli_usage_refusal("mcs51 supports firmware builds without host link, IR or optimization flags", fmt)
         }
         if !entry.ends_with(".blood") || out == entry || out.ends_with(".blood") {

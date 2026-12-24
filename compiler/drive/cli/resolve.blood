@@ -589,32 +589,37 @@ priv fn cli_build_default_out_stem(entry: str) -> Option<str> {
     Option<str>.None
 }
 
-/// Default `-o` output path for `blood build` when omitted, reusing `TargetProfile` extensions.
+/// Default `-o` output path for `blood build` when omitted, projected from [[blood.drive_core.BuildTarget]].
 /// `--emit-ir` exports a directory (removing stale shards and `native/`) and requires an explicit
 /// `-o DIR`, so it never gets an implicit path here.
 priv fn cli_build_default_out(entry: str, kind: blood.drive_core.LinkKind, target: str) -> Option<str> {
-    if target == blood.mcs51.TARGET {
-        let leaf = (try std.path.file_name_in(std.path.host_flavor(), entry)).ok() ?? return .None
-        if !leaf.ends_with(".blood") || leaf.len() <= 6 { return .None }
-        return .Some("${leaf[0..leaf.len() - 6]}.bin")
+    let bt = match (try blood.drive_core.BuildTarget.parse_or_host(target)).ok() {
+        Option.Some(parsed) => parsed
+        Option.None => blood.drive_core.BuildTarget.Llvm { target: blood.drive_core.host_target() }
     }
-    let stem = cli_build_default_out_stem(entry) ?? return Option<str>.None
-    let prof: compiler.TargetProfile = match (try blood.drive_core.Target.parse_or_host(target)).ok() {
-        Option.Some(t) => t.profile()
-        Option.None => blood.drive_core.host_target().profile()
-    }
-    let name: str = match kind {
-        blood.drive_core.LinkKind.Executable | blood.drive_core.LinkKind.HostExport => "$stem${prof.exe_ext()}"
-        blood.drive_core.LinkKind.Dylib | blood.drive_core.LinkKind.CDylib => match prof.obj_format {
-            compiler.ObjFormat.Wasm | compiler.ObjFormat.Coff => "$stem${prof.dylib_ext()}"
-            compiler.ObjFormat.MachO | compiler.ObjFormat.Elf => "lib$stem${prof.dylib_ext()}"
+    match bt {
+        blood.drive_core.BuildTarget.Mcs51 => {
+            let leaf = (try std.path.file_name_in(std.path.host_flavor(), entry)).ok() ?? return .None
+            if !leaf.ends_with(".blood") || leaf.len() <= 6 { return .None }
+            .Some("${leaf[0..leaf.len() - 6]}${bt.default_exe_ext()}")
         }
-        blood.drive_core.LinkKind.StaticLib => match prof.obj_format {
-            compiler.ObjFormat.Coff => "$stem.lib"
-            compiler.ObjFormat.MachO | compiler.ObjFormat.Elf | compiler.ObjFormat.Wasm => "lib$stem.a"
+        blood.drive_core.BuildTarget.Llvm { target: lt } => {
+            let stem = cli_build_default_out_stem(entry) ?? return Option<str>.None
+            let prof = lt.profile()
+            let name: str = match kind {
+                blood.drive_core.LinkKind.Executable | blood.drive_core.LinkKind.HostExport => "$stem${prof.exe_ext()}"
+                blood.drive_core.LinkKind.Dylib | blood.drive_core.LinkKind.CDylib => match prof.obj_format {
+                    compiler.ObjFormat.Wasm | compiler.ObjFormat.Coff => "$stem${prof.dylib_ext()}"
+                    compiler.ObjFormat.MachO | compiler.ObjFormat.Elf => "lib$stem${prof.dylib_ext()}"
+                }
+                blood.drive_core.LinkKind.StaticLib => match prof.obj_format {
+                    compiler.ObjFormat.Coff => "$stem.lib"
+                    compiler.ObjFormat.MachO | compiler.ObjFormat.Elf | compiler.ObjFormat.Wasm => "lib$stem.a"
+                }
+            }
+            Option<str>.Some(name)
         }
     }
-    Option<str>.Some(name)
 }
 
 priv fn cli_manifest_display_path(dir: str, file: str) -> str {

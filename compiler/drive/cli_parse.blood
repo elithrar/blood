@@ -617,7 +617,12 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) -> 
                     }
                     let trimmed_target = target.trim()
                     if trimmed_target != "" {
-                        let supported_wasm = try { blood.drive_core.Target.parse(trimmed_target)?.is_wasm() } catch { blood.drive_core.TargetInvalid.Unrecognized { .. } => false }
+                        let parsed_bt = (try blood.drive_core.BuildTarget.parse(trimmed_target)).ok()
+                        let supported_wasm = if parsed_bt is Option.Some(bt) && bt.llvm() is Option.Some(lt) {
+                            lt.is_wasm()
+                        } else {
+                            false
+                        }
                         if supported_wasm || blood.drive_core.target_spelling_is_wasm(trimmed_target) {
                             let purpose = if dev_mode { blood.drive_core.EmitPurpose.Dev } else { blood.drive_core.EmitPurpose.Release }
                             let knobs = blood.drive_core.BuildKnobs { lto, pgo: pgo.clone(), opt }

@@ -54,11 +54,53 @@ pub const WASM32_WASI: Target = Target { parsed: compiler.ParsedTarget { target:
 /// ARM64 Android, API 28+ (Bionic libc).
 pub const ANDROID_ARM64: Target = Target { parsed: compiler.ParsedTarget { target: compiler.LlvmTarget.Aarch64Android, env: compiler.ParsedEnv.Android } }
 
-/// Why `Target.parse` rejected its text: it names no target Blood builds for.
+/// Canonical CLI name of the direct MCS-51 (8051/8052) firmware target.
+pub const MCS51_TARGET_NAME: str = "mcs51"
+
+/// Why `Target.parse` or `BuildTarget.parse` rejected its text: it names no target Blood builds for.
 @derive(std.Eq, std.Show)
 pub enum TargetInvalid {
-    /// `text` is neither one of the eighteen short names nor a triple of a supported target.
+    /// `text` is neither a supported short name nor a triple of a supported target.
     Unrecognized { text: str },
+}
+
+/// Which compiler backend lowers a [[BuildTarget]].
+@derive(std.Eq, std.Ord, std.Hash, std.Show, bind.Pack, Copy)
+pub enum TargetBackend {
+    /// Full Blood compiler frontend -> BIR -> LLVM IR -> libLLVM/Clang -> linker/archiver.
+    Llvm,
+    /// Direct source-to-machine-code backend for classic 8-bit MCS-51 (8051/8052) ROM images.
+    DirectMcs51,
+}
+
+/// Declarative capability contract for one [[BuildTarget]]: drives CLI validation, default output
+/// naming, `blood run` eligibility, and cross-compilation diagnostics from a single table.
+@derive(std.Eq, std.Show, Copy)
+pub struct TargetCapabilities {
+    pub backend: TargetBackend,
+    pub exe: bool,
+    pub dylib: bool,
+    pub cdylib: bool,
+    pub staticlib: bool,
+    pub host_export: bool,
+    pub emit_ir: bool,
+    pub emit_header: bool,
+    pub linker_script: bool,
+    pub lto: bool,
+    pub pgo: bool,
+    pub opt: bool,
+    pub sanitizers: bool,
+    pub bare_metal: bool,
+    pub host_runnable: bool,
+}
+
+/// A canonical parsed CLI/build target across every compiler backend (all LLVM targets plus direct
+/// targets such as `mcs51`). Every user-facing target lookup, validation, and output-naming seam
+/// goes through `BuildTarget` so LLVM and non-LLVM backends share one target contract.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, bind.Pack, Copy)
+pub enum BuildTarget {
+    Llvm { target: Target },
+    Mcs51,
 }
 
 /// The `compiler.TargetProfile` row for `t`, read directly from `compiler.TARGET_PROFILES`.
@@ -182,7 +224,170 @@ pub fn Target.triple(t: Target) -> str {
     t.parsed.triple()
 }
 
-/// The short target names accepted by `--target`, read directly from `compiler.TARGET_PROFILES`
+/// Capabilities of an LLVM [[Target]].
+@budget(max_heap_allocs: 0)
+pub fn Target.capabilities(t: Target) -> TargetCapabilities {
+    if t.is_wasm() {
+        return TargetCapabilities {
+            backend: TargetBackend.Llvm,
+            exe: true,
+            dylib: false,
+            cdylib: true,
+            staticlib: false,
+            host_export: false,
+            emit_ir: true,
+            emit_header: true,
+            linker_script: false,
+            lto: true,
+            pgo: false,
+            opt: true,
+            sanitizers: false,
+            bare_metal: t.os() is compiler.TargetOsKind.Unknown,
+            host_runnable: false,
+        }
+    }
+    if t.is_apple_app() {
+        return TargetCapabilities {
+            backend: TargetBackend.Llvm,
+            exe: false,
+            dylib: false,
+            cdylib: false,
+            staticlib: true,
+            host_export: false,
+            emit_ir: true,
+            emit_header: true,
+            linker_script: false,
+            lto: true,
+            pgo: false,
+            opt: true,
+            sanitizers: false,
+            bare_metal: false,
+            host_runnable: false,
+        }
+    }
+    let staticlib = t.is_linux() || t.is_apple_arm64()
+    TargetCapabilities {
+        backend: TargetBackend.Llvm,
+        exe: true,
+        dylib: true,
+        cdylib: true,
+        staticlib,
+        host_export: true,
+        emit_ir: true,
+        emit_header: true,
+        linker_script: false,
+        lto: true,
+        pgo: true,
+        opt: true,
+        sanitizers: !t.is_windows() && !t.is_android(),
+        bare_metal: false,
+        host_runnable: !t.is_android(),
+    }
+}
+
+/// Parse any supported Blood build target across all backends (LLVM targets and `mcs51`).
+pub fn BuildTarget.parse(text: str) -> BuildTarget fails { TargetInvalid } {
+    let name: str = text.trim()
+    if name == MCS51_TARGET_NAME {
+        return BuildTarget.Mcs51
+    }
+    BuildTarget.Llvm { target: Target.parse(name)? }
+}
+
+/// Resolve an optional CLI `--target` spelling across all backends: blank selects the host target.
+pub fn BuildTarget.parse_or_host(text: str) -> BuildTarget fails { TargetInvalid } {
+    let name: str = text.trim()
+    if name == "" { return BuildTarget.Llvm { target: try_host_target()? } }
+    BuildTarget.parse(name)?
+}
+
+/// Which backend lowers `bt`.
+@budget(max_heap_allocs: 0)
+pub fn BuildTarget.backend(bt: BuildTarget) -> TargetBackend {
+    match bt {
+        BuildTarget.Llvm { .. } => TargetBackend.Llvm,
+        BuildTarget.Mcs51 => TargetBackend.DirectMcs51,
+    }
+}
+
+/// Extract the underlying LLVM [[Target]], or `None` for non-LLVM direct backends such as `mcs51`.
+@budget(max_heap_allocs: 0)
+pub fn BuildTarget.llvm(bt: BuildTarget) -> Option<Target> {
+    match bt {
+        BuildTarget.Llvm { target } => .Some(target),
+        BuildTarget.Mcs51 => .None,
+    }
+}
+
+/// Canonical target name (`aarch64-apple-darwin`, `x86_64-unknown-linux-musl`, `mcs51`, ...).
+pub fn BuildTarget.canonical_name(bt: BuildTarget) -> str {
+    match bt {
+        BuildTarget.Llvm { target } => target.triple(),
+        BuildTarget.Mcs51 => MCS51_TARGET_NAME,
+    }
+}
+
+/// Short CLI target name (`macos-arm64`, `linux-x86_64`, `mcs51`, ...).
+pub fn BuildTarget.short_name(bt: BuildTarget) -> str {
+    match bt {
+        BuildTarget.Llvm { target } => target.profile().spelling(),
+        BuildTarget.Mcs51 => MCS51_TARGET_NAME,
+    }
+}
+
+/// Capabilities of `bt`, covering both LLVM and direct backends through one uniform struct.
+@budget(max_heap_allocs: 0)
+pub fn BuildTarget.capabilities(bt: BuildTarget) -> TargetCapabilities {
+    match bt {
+        BuildTarget.Llvm { target } => target.capabilities(),
+        BuildTarget.Mcs51 => TargetCapabilities {
+            backend: TargetBackend.DirectMcs51,
+            exe: true,
+            dylib: false,
+            cdylib: false,
+            staticlib: false,
+            host_export: false,
+            emit_ir: false,
+            emit_header: false,
+            linker_script: false,
+            lto: false,
+            pgo: false,
+            opt: false,
+            sanitizers: false,
+            bare_metal: true,
+            host_runnable: false,
+        },
+    }
+}
+
+/// Whether `bt` is a cross-compilation target relative to `host`.
+@budget(max_heap_allocs: 0)
+pub fn BuildTarget.is_cross_from(bt: BuildTarget, host: Target) -> bool {
+    match bt {
+        BuildTarget.Llvm { target } => target != host,
+        BuildTarget.Mcs51 => true,
+    }
+}
+
+/// Default output filename extension for `bt` and executable builds (`.bin` for `mcs51`,
+/// `.wasm` for WebAssembly, `.exe` for Windows, `""` for hosted Unix).
+pub fn BuildTarget.default_exe_ext(bt: BuildTarget) -> str {
+    match bt {
+        BuildTarget.Llvm { target } => target.profile().exe_ext(),
+        BuildTarget.Mcs51 => ".bin",
+    }
+}
+
+/// Refusal message when a user attempts `blood run` on a target that cannot execute directly on
+/// `host` (MCS-51 firmware or bare-metal targets). Returns `None` for runnable targets.
+pub fn build_target_run_refusal(bt: BuildTarget) -> Option<str> {
+    match bt {
+        BuildTarget.Mcs51 => .Some("target '${bt.canonical_name()}' is a bare-metal firmware target and cannot run directly on this host; build with `blood build --target ${bt.short_name()}` and run in an 8051 simulator or flash to hardware"),
+        BuildTarget.Llvm { .. } => .None,
+    }
+}
+
+/// The short LLVM target names accepted by `--target`, read directly from `compiler.TARGET_PROFILES`
 /// so diagnostics never drift from the parser.
 pub fn supported_target_names() -> Vec<str> {
     let out: Vec<str> = []
@@ -192,8 +397,16 @@ pub fn supported_target_names() -> Vec<str> {
     out
 }
 
+/// Every short target name accepted by `blood build --target`, including direct non-LLVM backends
+/// such as `mcs51`.
+pub fn all_supported_target_names() -> Vec<str> {
+    let out = supported_target_names()
+    out.push(MCS51_TARGET_NAME.clone())
+    out
+}
+
 /// Diagnostic text for an unrecognized `--target` spelling, naming the rejected value and
-/// every short name from `compiler.TARGET_PROFILES`.
+/// every supported short target name across all backends.
 pub fn unrecognized_target_message(text: str) -> str {
-    "unrecognized target '$text'\nsupported: ${std.text.join(supported_target_names(), ", ")} (or an LLVM triple such as x86_64-unknown-linux-musl)"
+    "unrecognized target '$text'\nsupported: ${std.text.join(all_supported_target_names(), ", ")} (or an LLVM triple such as x86_64-unknown-linux-musl)"
 }
