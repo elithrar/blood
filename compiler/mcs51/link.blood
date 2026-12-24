@@ -268,29 +268,52 @@ priv fn place_packed(mut parts: Vec<Part>, layout: Layout) -> Map<str, u64> fail
         for idx in 0..atoms.len() {
             if is_placed[idx] { continue }
             let a = atoms[idx]
-            let group: Vec<u64> = [idx]
+            let readers: Vec<u64> = [idx]
+            let tables: Vec<u64> = []
             let group_set = Set.new<u64>()
             group_set.insert(idx)
             let pinned_limit: Option<u64> = .None
             let min_start: u64 = 0
-            for j in a.start..a.end {
-                if !(parts[j].kind is .PcRead) { continue }
-                let target_idx = label_owner.get(parts[j].target) ?? fail Fault { message: "unresolved label ${parts[j].target}" }
-                if atoms[target_idx].pinned {
-                    let t_pc = atoms[target_idx].fixed_pc
-                    pinned_limit = match pinned_limit {
-                        .Some(cur) => .Some(std.num.min(cur, t_pc))
-                        .None => .Some(t_pc)
+            let r_pos: u64 = 0
+            while r_pos < readers.len() {
+                let r_atom = atoms[readers[r_pos]]
+                for j in r_atom.start..r_atom.end {
+                    if !(parts[j].kind is .PcRead) { continue }
+                    let target_idx = label_owner.get(parts[j].target) ?? fail Fault { message: "unresolved label ${parts[j].target}" }
+                    if is_placed[target_idx] {
+                        let t_pc = placed_pc[target_idx]
+                        pinned_limit = match pinned_limit {
+                            .Some(cur) => .Some(std.num.min(cur, t_pc))
+                            .None => .Some(t_pc)
+                        }
+                        let reach: u64 = if parts[j].offset > 256 { 0 }
+                            else if parts[j].offset > 0 { 256 - parts[j].offset }
+                            else { 255 }
+                        if t_pc > reach + 3 {
+                            min_start = std.num.max(min_start, t_pc - reach - 3)
+                        }
+                    } else if !group_set.contains(target_idx) {
+                        tables.push(target_idx)
+                        group_set.insert(target_idx)
+                        let t_name = atoms[target_idx].name
+                        for other in 0..atoms.len() {
+                            if is_placed[other] || group_set.contains(other) { continue }
+                            let oa = atoms[other]
+                            let reads_t = for oj in oa.start..oa.end {
+                                if parts[oj].kind is .PcRead && parts[oj].target == t_name { break true }
+                            } else { false }
+                            if reads_t {
+                                readers.push(other)
+                                group_set.insert(other)
+                            }
+                        }
                     }
-                    let reach = if parts[j].offset > 0 { 256 - parts[j].offset } else { 255 }
-                    if t_pc > reach + 3 {
-                        min_start = std.num.max(min_start, t_pc - reach - 3)
-                    }
-                } else if !is_placed[target_idx] && !group_set.contains(target_idx) {
-                    group.push(target_idx)
-                    group_set.insert(target_idx)
                 }
+                r_pos += 1
             }
+            let group: Vec<u64> = []
+            for m in readers { group.push(m) }
+            for m in tables { group.push(m) }
             let total_need: u64 = 0
             for m in group { total_need += lengths[m] }
             match pick_gap(free, total_need, pinned_limit, min_start) {

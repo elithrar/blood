@@ -17,6 +17,8 @@ priv fn compare(mut g: Generator, op: std.meta.BinOp, a: Value, b: Value, yes: b
         let unequal = (op is .Ne) == yes
         if b.addr == IMM { test_byte(mut g, a, unequal, to)?; return }
         if a.addr == IMM { test_byte(mut g, b, unequal, to)?; return }
+        if bit(a.addr) && b.addr == IMM + 1 { test_byte(mut g, a, !unequal, to)?; return }
+        if bit(b.addr) && a.addr == IMM + 1 { test_byte(mut g, b, !unequal, to)?; return }
         if a.width == 1 && b.width == 1 && !bit(a.addr) && !bit(b.addr) {
             // CJNE can compare a register with a literal without destroying
             // the selector. This also keeps the next test in a chain valid.
@@ -183,6 +185,7 @@ priv fn pattern_values(tree: blood.Surface, g: Generator, pat_id: blood.SurfaceP
 priv fn match_scrutinee(tree: blood.Surface, mut g: Generator, scrutinee: blood.SurfaceExprId) -> Value fails { Fault } {
     if simple(tree, g, scrutinee)? is .Some(v) {
         if g.layout.explicit || v.addr >= IMM || bank(v.addr) || indirect(v.addr) ||
+            (bit(v.addr) && v.addr < BIT + 0x80) ||
             (v.addr >= g.layout.scratch && v.addr + v.width <= g.next) {
             return v
         }

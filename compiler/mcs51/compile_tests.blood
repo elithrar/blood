@@ -327,3 +327,22 @@ test "MCS-51 packs floating PC-relative tables across nearby ROM holes when no s
     assert image.listing.contains("005A  T2")
 }
 
+test "MCS-51 handles bool bit matches, shared floating PC-relative tables and oversized pc_byte rejection" {
+    let bool_src = "namespace io;\npub const MCS51_ROM_SIZE: u32 = 256\npub struct Device { pub flag: bool, pub out: u8 }\npub const BIT_flag: u8 = 0x00\npub const SFR_out: u8 = 0x90\npub fn main(mut hw: Device) {\n hw.out = match hw.flag {\n  true => 1\n  false => 2\n }\n}"
+    let bool_img = compile(bool_src)?
+    assert bool_img.listing.contains("30 00 ")
+    assert !bool_img.listing.contains("64 01")
+    let shared_src = "namespace io;\npub const MCS51_EXPLICIT: bool = true\npub const MCS51_PACK: bool = true\npub const MCS51_ROM_SIZE: u32 = 256\npub service MCS51 { fn pc_byte(table: [u8], offset: u8) -> u8 }\npub struct Device { pub acc: u8 }\npub const SFR_acc: u8 = 0xe0\npub const AT_reset: u16 = 0x0003\npub const AT_WALL: u16 = 0x0040\npub const WALL: [u8; 32] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]\npub fn reset(mut hw: Device) needs { MCS51 } { return read_b(mut hw) }\npub fn read_a(mut hw: Device) needs { MCS51 } { hw.acc = MCS51.pc_byte(SHARED, hw.acc); return reset(mut hw) }\npub fn read_b(mut hw: Device) needs { MCS51 } { hw.acc = MCS51.pc_byte(SHARED, hw.acc); return read_a(mut hw) }\npub const SHARED: [u8; 4] = [10, 20, 30, 40]\n"
+    let shared_img = compile(shared_src)?
+    assert shared_img.listing.contains("-> SHARED line 12")
+    assert shared_img.listing.contains("-> SHARED line 13")
+    let big = ""
+    for i in 0..257 {
+        if i > 0 { big.push(", ") }
+        big.push("0")
+    }
+    let big_src = "namespace io;\npub const MCS51_EXPLICIT: bool = true\npub const MCS51_ROM_SIZE: u32 = 512\npub service MCS51 { fn pc_byte(table: [u8], offset: u8) -> u8 }\npub struct Device { pub acc: u8 }\npub const SFR_acc: u8 = 0xe0\npub const BIG: [u8; 257] = [$big]\npub fn reset(mut hw: Device) needs { MCS51 } { hw.acc = MCS51.pc_byte(BIG, hw.acc) }"
+    assert rejected(big_src, "must be 1..256 bytes")
+}
+
+

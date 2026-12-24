@@ -112,6 +112,7 @@ priv fn operation(tree: blood.Surface, mut g: Generator, member: str, args: [blo
         let table = source_path(tree, args[0].value)?
         let desc = g.arrays.get(table) ?? fail problem(g, "unknown ROM table '$table'")
         if desc.width != 1 { fail problem(g, "MCS51.pc_byte requires a byte table") }
+        if desc.addr == 0 || desc.addr > 256 { fail problem(g, "MCS51.pc_byte table '$table' must be 1..256 bytes") }
         let offset = value_in(tree, mut g, args[1].value, 1)?
         load(mut g, offset.addr)?
         g.parts.push(Part { kind: .PcRead, target: table.clone(), offset: desc.addr, line: g.line })
