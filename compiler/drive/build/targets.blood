@@ -214,14 +214,17 @@ pub fn qv2_link_refusal(kind: blood.drive_core.LinkKind, target: str, emit_heade
         return .Some(why)
     }
     let parsed_opt = (try blood.drive_core.Target.parse_or_host(target)).ok()
-    if parsed_opt is .Some(pt) && blood.drive_core.link_is_apple_app(pt) && !blood.drive_core.link_is_archive(kind) {
-        return .Some("Apple app targets build static archives only: pass --staticlib")
+    if parsed_opt is .Some(pt) {
+        let caps = pt.capabilities()
+        if blood.drive_core.link_is_apple_app(pt) && !caps.exe && !blood.drive_core.link_is_archive(kind) {
+            return .Some("Apple app targets build static archives only: pass --staticlib")
+        }
     }
     if kind is blood.drive_core.LinkKind.StaticLib {
         let archive_shown = if target != "" { target.clone() } else { blood.drive_core.host_target_triple() }
         match parsed_opt {
             .Some(at) => {
-                if blood.drive_core.link_is_linux_elf(at) {
+                if at.capabilities().staticlib && blood.drive_core.link_is_linux_elf(at) {
                     return .None
                 }
                 if !blood.drive_core.link_is_apple(at) {

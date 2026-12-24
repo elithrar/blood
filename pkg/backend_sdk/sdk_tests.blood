@@ -1,0 +1,145 @@
+namespace backend_sdk;
+
+@derive(Copy)
+priv struct EchoBackend {}
+
+impl Backend for EchoBackend {
+    fn describe(b: EchoBackend) -> TargetDescriptor {
+        let _ = b
+        TargetDescriptor {
+            name: "echo8",
+            summary: "test echo backend",
+            ptr_bits: 16u8,
+            endian: Endian.Little,
+            default_ext: ".bin",
+            supported_formats: ["bin", "hex"],
+            wants_ir: true,
+            wants_sources: false,
+            run_refusal: "run echo8 images in the echo8 emulator",
+            capabilities: BackendCapabilities { exe: true, bare_metal: true },
+        }
+    }
+
+    fn compile(b: EchoBackend, req: CompileRequest) -> CompileOutput fails { Diagnostic } {
+        let _ = b
+        let Option.Some(prog) = req.program else {
+            fail error_diag("missing IrProgram")
+        }
+        if prog.functions.len() == 0u64 {
+            fail error_diag("empty program")
+        }
+        let rom: Vec<u8> = [0x42u8, prog.functions.len().to_u8()]
+        let out_bytes = if req.emit_format == "hex" {
+            std.bytes.of_str(intel_hex(rom.view_of()))
+        } else {
+            rom
+        }
+        CompileOutput {
+            artifacts: [
+                Artifact { suffix: "", bytes: out_bytes },
+                Artifact { suffix: ".map", bytes: std.bytes.of_str("entry=${prog.entry_name}\n") },
+            ],
+            diagnostics: [],
+            summary: "2 bytes",
+            code_bytes: 2u64,
+            data_bytes: 0u64,
+        }
+    }
+}
+
+test "wire request and response frame round-trip for Describe and Compile" {
+    let desc_req = encode_request(WireRequest.Describe)
+    let desc_resp_bytes = handle_frame(EchoBackend {}, desc_req.view_of())
+    let desc_resp = decode_response(desc_resp_bytes.view_of())?
+    match desc_resp {
+        WireResponse.Described { desc } => {
+            assert desc.name == "echo8"
+            assert desc.ptr_bits == 16u8
+            assert desc.default_ext == ".bin"
+            assert validate_descriptor(desc) is Result.Ok
+        }
+        _ => assert false
+    }
+
+    let ir = IrProgram {
+        entry_name: "demo.main",
+        entry_fn: 0u32,
+        types: [IrType.Unit, IrType.Scalar { scalar: IrScalar.U8 }],
+        structs: [],
+        consts: [IrConst { name: "K", symbol: "demo.K", bytes: [7u8], int_val: Option.Some(7u64) }],
+        functions: [
+            IrFunction {
+                name: "demo.main",
+                symbol: "demo.main",
+                is_entry: true,
+                params: [],
+                ret_ty: 1u32,
+                locals: [IrLocal { id: 0u32, name: "x", ty: 1u32 }],
+                reg_types: [1u32],
+                blocks: [
+                    IrBlock {
+                        id: 0u32,
+                        label: "entry",
+                        insts: [IrInst.Const { dst: 0u32, lit: IrLit.Int { scalar: IrScalar.U8, bits: 42u64 } }],
+                        term: IrTerm.Return { value: 0u32 },
+                    }
+                ],
+            }
+        ],
+    }
+    let creq = CompileRequest {
+        target: "echo8",
+        entry: "demo.main",
+        out_path: "/tmp/out.hex",
+        emit_format: "hex",
+        program: Option.Some(ir),
+    }
+    let comp_req = encode_request(WireRequest.Compile { req: creq })
+    let comp_resp_bytes = handle_frame(EchoBackend {}, comp_req.view_of())
+    let comp_resp = decode_response(comp_resp_bytes.view_of())?
+    match comp_resp {
+        WireResponse.Compiled { out } => {
+            assert out.artifacts.len() == 2u64
+            assert out.artifacts[0].suffix == ""
+            assert out.artifacts[1].suffix == ".map"
+            let hex = std.bytes.to_str(out.artifacts[0].bytes.view_of())?
+            assert hex.starts_with(":020000004201BB\n")
+            assert hex.ends_with(":00000001FF\n")
+        }
+        _ => assert false
+    }
+}
+
+test "frame decoding rejects bad magic, version mismatch, truncation, and trailing bytes" {
+    let valid = encode_request(WireRequest.Describe)
+
+    let bad_magic = valid.clone()
+    bad_magic[0] = 0u8
+    assert (try decode_request(bad_magic.view_of())) == Result<WireRequest, WireError>.Err { error: WireError.BadMagic }
+
+    let bad_ver = valid.clone()
+    bad_ver[4] = 99u8
+    assert (try decode_request(bad_ver.view_of())) == Result<WireRequest, WireError>.Err { error: WireError.UnsupportedVersion { got: 99u32, want: 1u32 } }
+
+    let short = valid[0..6]
+    assert (try decode_request(short)) == Result<WireRequest, WireError>.Err { error: WireError.Truncated }
+
+    let extra = valid.clone()
+    extra.push(0xAAu8)
+    assert (try decode_request(extra.view_of())) == Result<WireRequest, WireError>.Err { error: WireError.TrailingBytes { extra: 1u64 } }
+}
+
+test "artifact_suffix_ok blocks path traversal and unsafe filenames" {
+    assert artifact_suffix_ok("")
+    assert artifact_suffix_ok(".map")
+    assert artifact_suffix_ok(".hex")
+    assert artifact_suffix_ok(".sym_v1")
+    assert !artifact_suffix_ok("map")
+    assert !artifact_suffix_ok(".")
+    assert !artifact_suffix_ok("..")
+    assert !artifact_suffix_ok("../evil")
+    assert !artifact_suffix_ok("/etc/passwd")
+    assert !artifact_suffix_ok(".a/b")
+    assert !artifact_suffix_ok(".a\\b")
+    assert !artifact_suffix_ok(".a..b")
+}

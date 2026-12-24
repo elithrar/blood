@@ -653,6 +653,7 @@ priv struct Qv2ArtifactsEnv {
     request: view blood.query.QueryRequest
     digests: view Vec<blood_core.ContentDigest>
     emit_retention: EmitSessionRetention = .Release
+    ext_backend: view Option<ResolvedExternalBackend>
 }
 
 priv fn format_def_display(name: blood_core.DefName) -> str {
@@ -884,13 +885,13 @@ fn qv2_artifacts(
     mut phase: blood.drive_core.ProfileSpan,
     mut product: BuildProduct,
     move prefetched: Map<blood_core.Product, blood.query.LinkInputs>,
-) -> Artifacts needs { std.os.Libc, std.sys.Fs } fails { HostRefusal } {
+) -> Artifacts needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { HostRefusal } {
     blood.drive_core.advance_span(mut prof, mut phase, .ArtifactPrep)
     let triple = qv2_target_triple(env.cmd)
     let cold_oracle = env.cache is ArtifactsCache.Scratch
-    // Skip direct dev-image assembly under scratch isolation: its emitted executable embeds paths
-    // into the provider directory, which cannot outlive the disposable scratch dir.
-    let native = !cold_oracle && !(env.cmd is .Build { strip_blame: true, .. }) && qv2_native(env.cmd, triple)
+    let is_ext_backend = env.ext_backend is Option.Some(_)
+    // Skip direct dev-image assembly under scratch isolation or external pluggable backends.
+    let native = !is_ext_backend && !cold_oracle && !(env.cmd is .Build { strip_blame: true, .. }) && qv2_native(env.cmd, triple)
     let no_fallback = env.cmd is .Build { no_fallback: true, .. }
     if no_fallback && !native {
         fail HostRefusal { text: "native dev backend refused for this build (--no-fallback): target $triple, selected build flags, cold-oracle mode, or BLOOD_DEV_BACKEND require the LLVM backend" }
@@ -925,9 +926,42 @@ fn qv2_artifacts(
         let sources = Map.with_capacity<blood.link.UnitId, compiler.UnitSource>(src_cap)
         qv2_collect_unit_sources(link.units.view_of(), sites, env.source_request, std_source_request, if native { .SkipStd } else { .All }, mut sources)
         let sources_complete = !native
-        let .Build { out, dev, emit_ir, emit_header, rt_prefix, .. } = env.cmd else { fail HostRefusal { text: "expected a build request" } }
+        let .Build { entry, out, dev, emit_ir, emit_header, rt_prefix, opt, .. } = env.cmd else { fail HostRefusal { text: "expected a build request" } }
         product.warnings = []
         if native_simulation_warning(link, env.request) is .Some(warning) { product.warnings.push(warning) }
+        // Pluggable external backend: close into BIR, project clean `backend_sdk.IrProgram`
+        // (and optional checked source units), and hand off over `"BLBK"` IPC.
+        if env.ext_backend is Option.Some(ext) {
+            prefetched = Map.new()
+            let prog_opt: Option<backend_sdk.IrProgram> = if ext.desc.wants_ir {
+                blood.drive_core.advance_span(mut prof, mut phase, .Close)
+                let closed_prog = try { cs.closed(root.product)? } catch {
+                    why => fail HostRefusal { text: "${root.name}: ${qv2_query_fault_text(why)}" }
+                }
+                match project_closed_bundle_to_ir(closed_prog) {
+                    .Ok(ir) => Option.Some(ir)
+                    .Err(why) => fail HostRefusal { text: why }
+                }
+            } else {
+                Option.None
+            }
+            let src_units: Vec<backend_sdk.SourceUnit> = []
+            if ext.desc.wants_sources {
+                for mf in env.program.files {
+                    if mf.is_test { continue }
+                    if mf.path.starts_with("std/") || mf.path.starts_with("compiler/") || mf.path.starts_with("pkg/") || mf.path.starts_with(".blood/") {
+                        continue
+                    }
+                    let full = if env.checkout == "" || env.checkout == "." { mf.path.clone() } else { "${env.checkout}/${mf.path}" }
+                    if (try std.sys.Fs.read_text(full)).ok() is Option.Some(text) {
+                        src_units.push(backend_sdk.SourceUnit { name: mf.path.clone(), source: text })
+                    }
+                }
+            }
+            blood.drive_core.advance_span(mut prof, mut phase, .Emit)
+            let built_text = external_backend_emit(ext, move prog_opt, move src_units, entry, out, opt, env.inv.format, mut product.warnings)?
+            return .Built { text: built_text }
+        }
         // `--emit-ir` writes every closed unit's LLVM text through the bankless export path: the
         // manifest, staged native sources and `bootstrap.ps1` alone, never an object.
         if emit_ir {

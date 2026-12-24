@@ -577,3 +577,56 @@ test "supported_target_names and unrecognized_target_message match TARGET_PROFIL
     }
     assert msg.contains("x86_64-unknown-linux-musl")
 }
+
+test "BuildTarget parses built-in LLVM targets with precedence over external names and computes capabilities" {
+    let externals: Vec<str> = ["mcs51", "ebpf", "linux-x64"]
+    // Built-in LLVM target always wins even if an external list includes the same name.
+    let bt_llvm = BuildTarget.parse_with_external("linux-x64", externals.view_of())?
+    assert bt_llvm.backend() == TargetBackend.Llvm
+    assert bt_llvm.llvm() == Option<Target>.Some(LINUX_X64)
+    assert bt_llvm.canonical_name() == "x86_64-unknown-linux-gnu"
+    assert bt_llvm.short_name() == "linux-x64"
+    assert !bt_llvm.is_cross_from(LINUX_X64)
+    assert bt_llvm.is_cross_from(MACOS_ARM64)
+    assert build_target_run_refusal(bt_llvm, "") is Option.None
+
+    let bt_ext = BuildTarget.parse_with_external(" mcs51 ", externals.view_of())?
+    assert bt_ext.backend() == TargetBackend.External
+    assert bt_ext.llvm() is Option.None
+    assert bt_ext.canonical_name() == "mcs51"
+    assert bt_ext.short_name() == "mcs51"
+    assert bt_ext.is_cross_from(LINUX_X64)
+    assert bt_ext.is_cross_from(MACOS_ARM64)
+    let def_refusal = build_target_run_refusal(bt_ext, "") ?? ""
+    assert def_refusal.contains("external backend target") && def_refusal.contains("blood build --target mcs51")
+    let custom_refusal = build_target_run_refusal(bt_ext, "flash with stcgal") ?? ""
+    assert custom_refusal == "flash with stcgal"
+
+    // Unlisted external name is refused cleanly.
+    let missed: bool = try {
+        let _ = BuildTarget.parse_with_external("z80", externals.view_of())?
+        false
+    } catch {
+        TargetInvalid.Unrecognized { text } => text == "z80"
+    }
+    assert missed
+
+    // TargetCapabilities projection for built-in LLVM targets vs external backend descriptors.
+    let lin_caps = LINUX_X64.capabilities()
+    assert lin_caps.backend == TargetBackend.Llvm && lin_caps.exe && lin_caps.staticlib && lin_caps.lto && lin_caps.pgo && lin_caps.sanitizers && lin_caps.host_runnable
+    let wasm_caps = WASM32_UNKNOWN.capabilities()
+    assert wasm_caps.backend == TargetBackend.Llvm && wasm_caps.exe && wasm_caps.cdylib && !wasm_caps.dylib && !wasm_caps.pgo && wasm_caps.bare_metal && !wasm_caps.host_runnable
+    let ios_caps = IOS_ARM64.capabilities()
+    assert ios_caps.backend == TargetBackend.Llvm && !ios_caps.exe && ios_caps.staticlib && !ios_caps.host_runnable
+
+    let ext_caps = target_capabilities_from_backend(backend_sdk.BackendCapabilities {
+        exe: true,
+        bare_metal: true,
+        opt: true,
+    })
+    assert ext_caps.backend == TargetBackend.External && ext_caps.exe && ext_caps.bare_metal && ext_caps.opt && !ext_caps.lto && !ext_caps.pgo && !ext_caps.host_runnable
+
+    let ext_msg = unrecognized_target_message_with_externals("z80", ["mcs51", "ebpf"])
+    assert ext_msg.contains("mcs51") && ext_msg.contains("ebpf") && ext_msg.contains("linux-x64")
+}
+

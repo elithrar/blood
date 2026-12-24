@@ -1,0 +1,332 @@
+/// Projection from Blood's internal checked, monomorphized `ClosedBundle` (BIR) into the clean,
+/// versioned `backend_sdk.IrProgram` wire IR handed to pluggable external backends.
+namespace blood.drive;
+
+priv fn proj_scalar(s: compiler.BirScalar) -> backend_sdk.IrScalar {
+    match s {
+        compiler.BirScalar.U8 => backend_sdk.IrScalar.U8
+        compiler.BirScalar.U16 => backend_sdk.IrScalar.U16
+        compiler.BirScalar.U32 => backend_sdk.IrScalar.U32
+        compiler.BirScalar.U64 => backend_sdk.IrScalar.U64
+        compiler.BirScalar.I8 => backend_sdk.IrScalar.I8
+        compiler.BirScalar.I16 => backend_sdk.IrScalar.I16
+        compiler.BirScalar.I32 => backend_sdk.IrScalar.I32
+        compiler.BirScalar.I64 => backend_sdk.IrScalar.I64
+        compiler.BirScalar.F32 => backend_sdk.IrScalar.F32
+        compiler.BirScalar.F64 => backend_sdk.IrScalar.F64
+        compiler.BirScalar.F16 => backend_sdk.IrScalar.F16
+    }
+}
+
+priv fn proj_bin_op(op: compiler.BirBinOp) -> Option<backend_sdk.IrBinOp> {
+    match op {
+        compiler.BirBinOp.IntAddChecked | compiler.BirBinOp.IntAddWrap | compiler.BirBinOp.IntAddNoWrap | compiler.BirBinOp.FloatAdd => .Some(backend_sdk.IrBinOp.Add)
+        compiler.BirBinOp.IntSubChecked | compiler.BirBinOp.IntSubWrap | compiler.BirBinOp.IntSubNoWrap | compiler.BirBinOp.FloatSub => .Some(backend_sdk.IrBinOp.Sub)
+        compiler.BirBinOp.IntMulChecked | compiler.BirBinOp.IntMulWrap | compiler.BirBinOp.IntMulNoWrap | compiler.BirBinOp.FloatMul => .Some(backend_sdk.IrBinOp.Mul)
+        compiler.BirBinOp.IntDivChecked | compiler.BirBinOp.IntDivNonZero | compiler.BirBinOp.FloatDiv => .Some(backend_sdk.IrBinOp.Div)
+        compiler.BirBinOp.IntRemChecked | compiler.BirBinOp.IntRemNonZero | compiler.BirBinOp.FloatRem => .Some(backend_sdk.IrBinOp.Rem)
+        compiler.BirBinOp.BitAnd => .Some(backend_sdk.IrBinOp.BitAnd)
+        compiler.BirBinOp.BitOr => .Some(backend_sdk.IrBinOp.BitOr)
+        compiler.BirBinOp.BitXor => .Some(backend_sdk.IrBinOp.BitXor)
+        compiler.BirBinOp.ShlChecked | compiler.BirBinOp.ShlInRange => .Some(backend_sdk.IrBinOp.Shl)
+        compiler.BirBinOp.ShrChecked | compiler.BirBinOp.ShrInRange => .Some(backend_sdk.IrBinOp.Shr)
+        compiler.BirBinOp.Eq => .Some(backend_sdk.IrBinOp.Eq)
+        compiler.BirBinOp.Ne => .Some(backend_sdk.IrBinOp.Ne)
+        compiler.BirBinOp.Lt => .Some(backend_sdk.IrBinOp.Lt)
+        compiler.BirBinOp.Le => .Some(backend_sdk.IrBinOp.Le)
+        compiler.BirBinOp.Gt => .Some(backend_sdk.IrBinOp.Gt)
+        compiler.BirBinOp.Ge => .Some(backend_sdk.IrBinOp.Ge)
+        _ => .None
+    }
+}
+
+priv fn proj_unary_op(op: compiler.BirUnaryOp) -> Option<backend_sdk.IrUnaryOp> {
+    match op {
+        compiler.BirUnaryOp.IntNegChecked | compiler.BirUnaryOp.IntNegWrap | compiler.BirUnaryOp.IntNegNoWrap | compiler.BirUnaryOp.FloatNeg => .Some(backend_sdk.IrUnaryOp.Neg)
+        compiler.BirUnaryOp.BoolNot => .Some(backend_sdk.IrUnaryOp.Not)
+        compiler.BirUnaryOp.BitNot => .Some(backend_sdk.IrUnaryOp.BitNot)
+        _ => .None
+    }
+}
+
+priv fn proj_symbol_name(sym_opt: Option<compiler.SymbolName>, fallback: str) -> str {
+    match sym_opt {
+        Option.Some(compiler.SymbolName.Public { qualified, .. }) => qualified.clone()
+        Option.Some(compiler.SymbolName.Private { name, .. }) => name.clone()
+        Option.Some(compiler.SymbolName.Lifted { ordinal, .. }) => "${fallback}__closure_$ordinal"
+        Option.Some(compiler.SymbolName.Entry { mode, .. }) => "entry.$mode"
+        Option.None => fallback.clone()
+    }
+}
+
+priv fn proj_is_std_symbol(name: str) -> bool {
+    name.starts_with("std.") || name.starts_with("core.") || name.starts_with("bind.")
+}
+
+priv fn proj_type_node(t: compiler.BirTypeNode, base_off: u32) -> backend_sdk.IrType {
+    match t {
+        compiler.BirTypeNode.Unit => backend_sdk.IrType.Unit
+        compiler.BirTypeNode.Bool => backend_sdk.IrType.Bool
+        compiler.BirTypeNode.Scalar { scalar } => backend_sdk.IrType.Scalar { scalar: proj_scalar(scalar) }
+        compiler.BirTypeNode.Struct { def } => backend_sdk.IrType.Struct { id: def }
+        compiler.BirTypeNode.Enum { def } => backend_sdk.IrType.Enum { id: def }
+        compiler.BirTypeNode.Array { elem, len } => backend_sdk.IrType.Array { elem: base_off + elem, len: len.to_u64() }
+        compiler.BirTypeNode.Tuple { items } => backend_sdk.IrType.Tuple { elems: [base_off + it for it in items] }
+        compiler.BirTypeNode.Slice { elem } => backend_sdk.IrType.Slice { elem: base_off + elem }
+        compiler.BirTypeNode.Str => backend_sdk.IrType.Str
+        compiler.BirTypeNode.Fn { .. } | compiler.BirTypeNode.Closure { .. } => backend_sdk.IrType.FnPtr
+        compiler.BirTypeNode.View { .. } | compiler.BirTypeNode.Mut { .. } => backend_sdk.IrType.Ptr
+        compiler.BirTypeNode.Buf { .. } => backend_sdk.IrType.Opaque { desc: "buf" }
+        compiler.BirTypeNode.Simd { .. } => backend_sdk.IrType.Opaque { desc: "simd" }
+        compiler.BirTypeNode.RuntimeCell { .. } => backend_sdk.IrType.Opaque { desc: "rt_cell" }
+    }
+}
+
+priv fn proj_call_arg_reg(arg: compiler.BirCallArg) -> Option<u32> {
+    match arg {
+        compiler.BirCallArg.ByValue { reg, .. } => .Some(reg)
+        compiler.BirCallArg.ByPlace { .. } => .None
+    }
+}
+
+priv fn proj_inst(
+    op: compiler.BirOp,
+    type_off: u32,
+    unit_refs: [Option<blood.Hash>],
+    hash_to_name: Map<blood.Hash, str>,
+    const_hash_to_idx: Map<blood.Hash, u32>,
+) -> backend_sdk.IrInst {
+    match op {
+        compiler.BirOp.Const { dst, value } => {
+            let lit = match value {
+                compiler.BirLiteral.Unit => backend_sdk.IrLit.Unit
+                compiler.BirLiteral.Bool { value: b } => backend_sdk.IrLit.Bool { value: b }
+                compiler.BirLiteral.Scalar { scalar, bits } => backend_sdk.IrLit.Int { scalar: proj_scalar(scalar), bits }
+            }
+            backend_sdk.IrInst.Const { dst, lit }
+        }
+        compiler.BirOp.StrConst { dst, value } => {
+            backend_sdk.IrInst.Const { dst, lit: backend_sdk.IrLit.Str { value: value.clone() } }
+        }
+        compiler.BirOp.LoadConstDef { dst, def_hash } => {
+            let idx_opt: Option<u32> = if def_hash.to_u64() < unit_refs.len {
+                match unit_refs[def_hash.to_u64()] {
+                    Option.Some(h) => const_hash_to_idx.get_cloned(h)
+                    Option.None => Option<u32>.None
+                }
+            } else {
+                Option<u32>.None
+            }
+            match idx_opt {
+                Option.Some(ci) => backend_sdk.IrInst.LoadConst { dst, const_idx: ci }
+                Option.None => backend_sdk.IrInst.Unsupported { dst: .Some(dst), op_name: "LoadConstDef(unresolved)" }
+            }
+        }
+        compiler.BirOp.Copy { dst, src } => backend_sdk.IrInst.Copy { dst, src }
+        compiler.BirOp.Unary { dst, ty, op: uop, src } => {
+            match proj_unary_op(uop) {
+                Option.Some(po) => backend_sdk.IrInst.Unary { dst, ty: type_off + ty, op: po, src }
+                Option.None => backend_sdk.IrInst.Unsupported { dst: .Some(dst), op_name: "Unary" }
+            }
+        }
+        compiler.BirOp.Binary { dst, operand_ty, op: bop, lhs, rhs } => {
+            match proj_bin_op(bop) {
+                Option.Some(po) => backend_sdk.IrInst.Binary { dst, ty: type_off + operand_ty, op: po, lhs, rhs }
+                Option.None => backend_sdk.IrInst.Unsupported { dst: .Some(dst), op_name: "Binary" }
+            }
+        }
+        compiler.BirOp.Cast { dst, src_ty, dst_ty, src, .. } => {
+            backend_sdk.IrInst.Cast { dst, src_ty: type_off + src_ty, dst_ty: type_off + dst_ty, src }
+        }
+        compiler.BirOp.LoadPlace { dst, place } => {
+            if place.projections.len() == 0u64 {
+                backend_sdk.IrInst.LoadLocal { dst, slot: place.root }
+            } else {
+                backend_sdk.IrInst.Unsupported { dst: .Some(dst), op_name: "LoadPlace(projected)" }
+            }
+        }
+        compiler.BirOp.TakeSlot { dst, slot } => {
+            backend_sdk.IrInst.LoadLocal { dst, slot }
+        }
+        compiler.BirOp.StorePlace { place, src } => {
+            if place.projections.len() == 0u64 {
+                backend_sdk.IrInst.StoreLocal { slot: place.root, src }
+            } else {
+                backend_sdk.IrInst.Unsupported { dst: Option.None, op_name: "StorePlace(projected)" }
+            }
+        }
+        compiler.BirOp.DropSlot { .. } | compiler.BirOp.ContractBegin | compiler.BirOp.ContractEnd => {
+            backend_sdk.IrInst.Unsupported { dst: Option.None, op_name: "Noop" }
+        }
+        compiler.BirOp.ExtractField { dst, base, field_idx, .. } => {
+            backend_sdk.IrInst.FieldGet { dst, base, field_idx: field_idx.to_u32() }
+        }
+        compiler.BirOp.MakeStruct { dst, struct_hash, fields } => {
+            backend_sdk.IrInst.MakeStruct { dst, struct_id: struct_hash, fields: fields.clone() }
+        }
+        compiler.BirOp.Call { dst, callee, args } => {
+            let cname: str = if callee.to_u64() < unit_refs.len {
+                match unit_refs[callee.to_u64()] {
+                    Option.Some(h) => hash_to_name.get_cloned(h) ?? "fn_${callee}"
+                    Option.None => "fn_${callee}"
+                }
+            } else {
+                "fn_${callee}"
+            }
+            let arg_regs: Vec<u32> = []
+            let all_val = for a in args {
+                match proj_call_arg_reg(a) {
+                    Option.Some(r) => arg_regs.push(r)
+                    Option.None => break false
+                }
+            } else { true }
+            if all_val {
+                backend_sdk.IrInst.Call { dst, callee: cname, args: arg_regs }
+            } else {
+                backend_sdk.IrInst.Unsupported { dst: .Some(dst), op_name: "Call(by_place)" }
+            }
+        }
+        other => backend_sdk.IrInst.Unsupported { dst: Option.None, op_name: other.variant_name() }
+    }
+}
+
+priv fn proj_term(term: compiler.BirTerminator) -> backend_sdk.IrTerm {
+    match term {
+        compiler.BirTerminator.Jump { target } => backend_sdk.IrTerm.Jump { target }
+        compiler.BirTerminator.Branch { cond, then_bb, else_bb, .. } => backend_sdk.IrTerm.Branch { cond, then_bb, else_bb }
+        compiler.BirTerminator.Switch { discr, cases, default_bb, .. } => {
+            let sc: Vec<backend_sdk.IrSwitchCase> = [backend_sdk.IrSwitchCase { value: c.case, target: c.block } for c in cases]
+            backend_sdk.IrTerm.Switch { discr, cases: sc, default_bb }
+        }
+        compiler.BirTerminator.Return { value, .. } => backend_sdk.IrTerm.Return { value }
+        compiler.BirTerminator.Trap { kind, .. } => backend_sdk.IrTerm.Trap { reason: compiler.trap_name(kind) }
+        compiler.BirTerminator.Interrupt { .. } => backend_sdk.IrTerm.Trap { reason: "interrupt" }
+    }
+}
+
+/// Project a Blood [[blood.query.ClosedBundle]] into a self-contained [[backend_sdk.IrProgram]].
+///
+/// Only non-`std` reachable user units (plus the entry unit) are emitted, keeping the wire bundle
+/// compact and free of host-OS runtime shims.
+pub fn project_closed_bundle_to_ir(closed: blood.query.ClosedBundle) -> Result<backend_sdk.IrProgram, str> {
+    let entry_unit_idx: u64 = match closed.entry {
+        blood.query.BundleEntry.Main { entry_unit, .. } => entry_unit
+        _ => 0u64
+    }
+    let entry_name: str = match closed.entry {
+        blood.query.BundleEntry.Main { name, .. } => name.clone()
+        _ => "main"
+    }
+
+    // Build hash -> human symbol name map across all closed units.
+    let hash_to_name = Map.with_capacity<blood.Hash, str>(closed.units.len())
+    for i in 0..closed.units.len() {
+        let cu = closed.units[i]
+        let nm = proj_symbol_name(cu.unit.symbol, "unit_$i")
+        hash_to_name.insert(cu.content, nm.clone())
+        hash_to_name.insert(cu.unit.unit.hash, nm)
+    }
+
+    // Project compile-time evaluated constants.
+    let ir_consts: Vec<backend_sdk.IrConst> = []
+    let const_hash_to_idx = Map.with_capacity<blood.Hash, u32>(closed.consts.len())
+    for ci in 0..closed.consts.len() {
+        let fc = closed.consts[ci]
+        let cname = proj_symbol_name(fc.baked.symbol, "const_$ci")
+        if proj_is_std_symbol(cname) { continue }
+        let idx = ir_consts.len().to_u32()
+        const_hash_to_idx.insert(fc.baked.def, idx)
+        let int_val: Option<u64> = Option<u64>.None
+        let bytes: Vec<u8> = []
+        if fc.baked.root.to_u64() < fc.baked.nodes.len() {
+            match fc.baked.nodes[fc.baked.root.to_u64()] {
+                compiler.BirConstNode.Scalar { bits, .. } => { int_val = Option.Some(bits) }
+                compiler.BirConstNode.Bool { value } => { int_val = Option.Some(if value { 1u64 } else { 0u64 }) }
+                compiler.BirConstNode.Str { value } => { bytes = std.bytes.of_str(value) }
+                compiler.BirConstNode.Array { items } => {
+                    for it in items {
+                        if it.to_u64() < fc.baked.nodes.len() {
+                            if fc.baked.nodes[it.to_u64()] is compiler.BirConstNode.Scalar { bits, .. } {
+                                bytes.push((bits & 0xffu64).to_u8())
+                            }
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+        ir_consts.push(backend_sdk.IrConst { name: cname.clone(), symbol: cname, bytes, int_val })
+    }
+
+    let ir_types: Vec<backend_sdk.IrType> = []
+    let ir_fns: Vec<backend_sdk.IrFunction> = []
+    let projected_entry_fn: u32 = 0u32
+    let found_entry = false
+
+    for ui in 0..closed.units.len() {
+        let cu = closed.units[ui]
+        let is_entry = ui == entry_unit_idx
+        let fn_name = proj_symbol_name(cu.unit.symbol, "unit_$ui")
+        if !is_entry && proj_is_std_symbol(fn_name) { continue }
+        let f = try { blood.link.decode_unit_body(cu.unit)? } catch {
+            blood.Unsupported { .. } => return .Err("failed decoding BIR unit '$fn_name': unsupported feature")
+            std.Malformed { at } => return .Err("failed decoding BIR unit '$fn_name': malformed at byte $at")
+        }
+        let type_off = ir_types.len().to_u32()
+        for t in cu.unit.unit.types {
+            ir_types.push(proj_type_node(t, type_off))
+        }
+        let params: Vec<backend_sdk.IrParam> = [
+            backend_sdk.IrParam { name: p.name.clone(), slot: p.slot, ty: type_off + p.ty }
+            for p in f.params
+        ]
+        let locals: Vec<backend_sdk.IrLocal> = [
+            backend_sdk.IrLocal { id: s.id, name: s.name.clone(), ty: type_off + s.ty }
+            for s in f.slots
+        ]
+        let reg_types: Vec<u32> = [type_off + rt for rt in f.reg_types]
+        let blocks: Vec<backend_sdk.IrBlock> = []
+        for bb in f.blocks {
+            let insts: Vec<backend_sdk.IrInst> = []
+            for inst in bb.insts {
+                let pi = proj_inst(inst.op, type_off, cu.unit.refs.view_of(), hash_to_name, const_hash_to_idx)
+                if pi is backend_sdk.IrInst.Unsupported { op_name: "Noop", .. } { continue }
+                insts.push(pi)
+            }
+            blocks.push(backend_sdk.IrBlock {
+                id: bb.id,
+                label: bb.label.clone(),
+                insts,
+                term: proj_term(bb.term),
+            })
+        }
+        if is_entry {
+            projected_entry_fn = ir_fns.len().to_u32()
+            found_entry = true
+        }
+        ir_fns.push(backend_sdk.IrFunction {
+            name: fn_name.clone(),
+            symbol: fn_name,
+            export_name: f.export_name.clone(),
+            is_entry,
+            params,
+            ret_ty: type_off + f.return_type,
+            locals,
+            reg_types,
+            blocks,
+        })
+    }
+
+    if !found_entry && ir_fns.len() == 0u64 {
+        return .Err("closed program contained no user functions to hand to external backend")
+    }
+    .Ok(backend_sdk.IrProgram {
+        schema_version: backend_sdk.IR_SCHEMA_VERSION,
+        entry_name,
+        entry_fn: projected_entry_fn,
+        types: ir_types,
+        structs: [],
+        consts: ir_consts,
+        functions: ir_fns,
+    })
+}

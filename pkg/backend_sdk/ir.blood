@@ -1,0 +1,194 @@
+/// Clean, versioned, self-contained checked-program IR delivered by the Blood compiler to
+/// pluggable external backends (`namespace backend_sdk`).
+///
+/// Projected from Blood's full typechecked, ownership-checked, monomorphized `ClosedBundle`
+/// without exposing unstable internal compiler representation details.
+namespace backend_sdk;
+
+/// Current checked-IR schema version inside `IrProgram`.
+pub const IR_SCHEMA_VERSION: u32 = 1u32
+
+/// Scalar numeric types supported by Blood's checked IR.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, bind.Pack, Copy)
+pub enum IrScalar {
+    U8,
+    U16,
+    U32,
+    U64,
+    I8,
+    I16,
+    I32,
+    I64,
+    F32,
+    F64,
+    F16,
+}
+
+/// Resolved types in an `IrProgram` type table.
+@derive(std.Eq, std.Show, bind.Pack)
+pub enum IrType {
+    Unit,
+    Bool,
+    Scalar { scalar: IrScalar },
+    Ptr,
+    Struct { id: u32 },
+    Enum { id: u32 },
+    Array { elem: u32, len: u64 },
+    Tuple { elems: Vec<u32> },
+    Slice { elem: u32 },
+    Str,
+    FnPtr,
+    Opaque { desc: str },
+}
+
+/// One field of an `IrStruct` definition.
+@derive(std.Eq, std.Show, bind.Pack)
+pub struct IrStructField {
+    pub name: str,
+    pub ty: u32,
+}
+
+/// One resolved struct type definition.
+@derive(std.Eq, std.Show, bind.Pack)
+pub struct IrStruct {
+    pub id: u32,
+    pub name: str,
+    pub fields: Vec<IrStructField>,
+}
+
+/// Binary integer, bitwise, and comparison operations.
+@derive(std.Eq, std.Show, bind.Pack, Copy)
+pub enum IrBinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+/// Unary operations.
+@derive(std.Eq, std.Show, bind.Pack, Copy)
+pub enum IrUnaryOp {
+    Neg,
+    Not,
+    BitNot,
+}
+
+/// Literal constant value inside an `IrInst.Const`.
+@derive(std.Eq, std.Show, bind.Pack)
+pub enum IrLit {
+    Unit,
+    Bool { value: bool },
+    Int { scalar: IrScalar, bits: u64 },
+    Str { value: str },
+}
+
+/// One SSA/CFG instruction inside an `IrBlock`.
+///
+/// Register IDs (`dst`, `src`, `lhs`, `rhs`, `args`) index `IrFunction.reg_types`; local slot IDs
+/// (`slot`) index `IrFunction.locals`. Operations outside the core portable IR surface are
+/// preserved explicitly as `Unsupported` so a backend can diagnose them cleanly instead of
+/// silently miscompiling.
+@derive(std.Eq, std.Show, bind.Pack)
+pub enum IrInst {
+    Const { dst: u32, lit: IrLit },
+    LoadConst { dst: u32, const_idx: u32 },
+    Copy { dst: u32, src: u32 },
+    Unary { dst: u32, ty: u32, op: IrUnaryOp, src: u32 },
+    Binary { dst: u32, ty: u32, op: IrBinOp, lhs: u32, rhs: u32 },
+    Cast { dst: u32, src_ty: u32, dst_ty: u32, src: u32 },
+    LoadLocal { dst: u32, slot: u32 },
+    StoreLocal { slot: u32, src: u32 },
+    FieldGet { dst: u32, base: u32, field_idx: u32 },
+    MakeStruct { dst: u32, struct_id: u32, fields: Vec<u32> },
+    Call { dst: u32, callee: str, args: Vec<u32> },
+    Unsupported { dst: Option<u32>, op_name: str },
+}
+
+/// One case arm of an `IrTerm.Switch`.
+@derive(std.Eq, std.Show, bind.Pack, Copy)
+pub struct IrSwitchCase {
+    pub value: u64,
+    pub target: u32,
+}
+
+/// Control-flow terminator closing an `IrBlock`.
+@derive(std.Eq, std.Show, bind.Pack)
+pub enum IrTerm {
+    Jump { target: u32 },
+    Branch { cond: u32, then_bb: u32, else_bb: u32 },
+    Switch { discr: u32, cases: Vec<IrSwitchCase>, default_bb: u32 },
+    Return { value: u32 },
+    Trap { reason: str },
+}
+
+/// One basic block in an `IrFunction`.
+@derive(std.Eq, std.Show, bind.Pack)
+pub struct IrBlock {
+    pub id: u32,
+    pub label: str,
+    pub insts: Vec<IrInst>,
+    pub term: IrTerm,
+}
+
+/// One formal parameter of an `IrFunction` (bound into local `slot`).
+@derive(std.Eq, std.Show, bind.Pack)
+pub struct IrParam {
+    pub name: str,
+    pub slot: u32,
+    pub ty: u32,
+}
+
+/// One stack/frame local slot of an `IrFunction`.
+@derive(std.Eq, std.Show, bind.Pack)
+pub struct IrLocal {
+    pub id: u32,
+    pub name: str,
+    pub ty: u32,
+}
+
+/// One monomorphized, typechecked, ownership-checked Blood function.
+@derive(std.Eq, std.Show, bind.Pack)
+pub struct IrFunction {
+    pub name: str,
+    pub symbol: str,
+    pub export_name: Option<str> = Option.None,
+    pub is_entry: bool = false,
+    pub params: Vec<IrParam> = [],
+    pub ret_ty: u32 = 0u32,
+    pub locals: Vec<IrLocal> = [],
+    pub reg_types: Vec<u32> = [],
+    pub blocks: Vec<IrBlock> = [],
+}
+
+/// One compile-time evaluated constant item.
+@derive(std.Eq, std.Show, bind.Pack)
+pub struct IrConst {
+    pub name: str,
+    pub symbol: str,
+    pub bytes: Vec<u8> = [],
+    pub int_val: Option<u64> = Option.None,
+}
+
+/// Complete checked, monomorphized program handed to a pluggable backend.
+@derive(std.Eq, std.Show, bind.Pack)
+pub struct IrProgram {
+    pub schema_version: u32 = IR_SCHEMA_VERSION,
+    pub entry_name: str,
+    pub entry_fn: u32 = 0u32,
+    pub types: Vec<IrType> = [],
+    pub structs: Vec<IrStruct> = [],
+    pub consts: Vec<IrConst> = [],
+    pub functions: Vec<IrFunction> = [],
+}

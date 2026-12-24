@@ -1,0 +1,177 @@
+/// Out-of-process binary IPC client for pluggable external Blood backends (`namespace blood.drive`).
+///
+/// Speaks the `"BLBK"` framed `bind.Pack` protocol from `pkg/backend_sdk` over a full-duplex
+/// `std.sys.IoChild` pipe with bounded timeouts and a sanitized environment.
+namespace blood.drive;
+
+/// Default deadline for the `Describe` handshake (30 seconds).
+priv const BACKEND_DESCRIBE_TIMEOUT_NS: u64 = 30_000_000_000u64
+
+/// Default deadline for a `Compile` invocation (120 seconds).
+priv const BACKEND_COMPILE_TIMEOUT_NS: u64 = 120_000_000_000u64
+
+/// Maximum stderr text retained from a backend process for error diagnostics (64 KiB).
+priv const BACKEND_MAX_STDERR_BYTES: u64 = 65_536u64
+
+/// One framed request/response RPC round-trip against an external backend binary at `bin_path`.
+///
+/// When `inherit_env` is `false` (default for `caps: [.Stdio]` backends), the child starts with an
+/// empty environment so no host secrets or tokens can leak into the backend process.
+pub fn backend_rpc(
+    bin_path: str,
+    req: backend_sdk.WireRequest,
+    timeout_ns: u64,
+    inherit_env: bool,
+) -> Result<backend_sdk.WireResponse, str> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: bin_path.clone(),
+        args: [],
+        cwd: "",
+        env: if inherit_env { Option<Vec<str>>.None } else { Option<Vec<str>>.Some([]) },
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns,
+    }
+    let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch {
+        std.sys.IoError { kind, path } => return .Err("failed to spawn external backend '$bin_path' ($path): ${kind}")
+    }
+    let req_bytes = backend_sdk.encode_request(req)
+    let write_res: Result<(), std.sys.IoError> = try {
+        child.write_all(req_bytes.view_of())?
+        .Ok(())
+    } catch {
+        err => .Err(err)
+    }
+    child.close_stdin()
+    if write_res is .Err(std.sys.IoError { kind, .. }) {
+        child.abort()
+        return .Err("failed writing IPC request to external backend '$bin_path': $kind")
+    }
+
+    let stdout_all: Vec<u8> = []
+    let stderr_all: Vec<u8> = []
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+    let read_slice_ns: u64 = if timeout_ns > 0u64 { timeout_ns } else { BACKEND_COMPILE_TIMEOUT_NS }
+
+    // Drain stdout until EOF or frame cap exceeded.
+    while true {
+        chunk.clear()
+        let n_res: Result<u64, std.sys.IoError> = try {
+            .Ok(child.read_stdout_within(mut chunk, read_slice_ns)?)
+        } catch {
+            err => .Err(err)
+        }
+        match n_res {
+            .Ok(0u64) => break
+            .Ok(n) => {
+                if stdout_all.len() + n > backend_sdk.MAX_FRAME_BYTES {
+                    child.abort()
+                    return .Err("external backend '$bin_path' output exceeded ${backend_sdk.MAX_FRAME_BYTES} bytes")
+                }
+                let slice = chunk.view_of()
+                for i in 0..n { stdout_all.push(slice[i]) }
+            }
+            .Err(std.sys.IoError { kind, .. }) => {
+                child.abort()
+                return .Err("failed reading IPC response from external backend '$bin_path': $kind")
+            }
+        }
+    }
+
+    // Drain bounded stderr for diagnostics.
+    while stderr_all.len() < BACKEND_MAX_STDERR_BYTES {
+        chunk.clear()
+        let err_n = (try child.read_stderr_within(mut chunk, 500_000_000u64)).ok() ?? 0u64
+        if err_n == 0u64 { break }
+        let slice = chunk.view_of()
+        let take = std.num.min<u64>(err_n, BACKEND_MAX_STDERR_BYTES - stderr_all.len())
+        for i in 0..take { stderr_all.push(slice[i]) }
+    }
+
+    let exit_res: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+        .Ok(child.wait_within(read_slice_ns)?)
+    } catch {
+        err => .Err(err)
+    }
+    let exit_opt = match exit_res {
+        .Ok(opt) => opt
+        .Err(std.sys.IoError { kind, .. }) => {
+            child.abort()
+            return .Err("failed waiting on external backend '$bin_path': $kind")
+        }
+    }
+    let Option.Some(_) = exit_opt else {
+        child.abort()
+        return .Err("external backend '$bin_path' timed out")
+    }
+    let close_res: Result<std.sys.Exit, std.sys.IoError> = try {
+        .Ok(std.sys.IoChild.close_exit(move child)?)
+    } catch {
+        err => .Err(err)
+    }
+    let exit = match close_res {
+        .Ok(e) => e
+        .Err(std.sys.IoError { kind, .. }) => return .Err("failed closing external backend '$bin_path': $kind")
+    }
+
+    let stderr_text = std.text.from_utf8_lossy(stderr_all.view_of()).trim().clone()
+    let exit_ok = match exit {
+        std.sys.Exit.Code { code: 0u8 } => true
+        _ => false
+    }
+    if !exit_ok {
+        if stdout_all.len() > 0u64 {
+            if (try backend_sdk.decode_response(stdout_all.view_of())).ok() is Option.Some(resp) {
+                return .Ok(resp)
+            }
+        }
+        let detail = if stderr_text != "" { ": $stderr_text" } else { "" }
+        return .Err("external backend '$bin_path' exited unsuccessfully ($exit)$detail")
+    }
+    if stdout_all.len() == 0u64 {
+        let detail = if stderr_text != "" { ": $stderr_text" } else { "" }
+        return .Err("external backend '$bin_path' wrote an empty response$detail")
+    }
+    try {
+        .Ok(backend_sdk.decode_response(stdout_all.view_of())?)
+    } catch {
+        err => {
+            let detail = if stderr_text != "" { " (stderr: $stderr_text)" } else { "" }
+            .Err("${backend_sdk.wire_error_text(err)}$detail")
+        }
+    }
+}
+
+/// Perform the `Describe` handshake against a pluggable external backend binary and validate its
+/// returned [[backend_sdk.TargetDescriptor]].
+pub fn backend_describe(bin_path: str, inherit_env: bool) -> Result<backend_sdk.TargetDescriptor, str> needs { std.sys.Process } {
+    let resp = match backend_rpc(bin_path, backend_sdk.WireRequest.Describe, BACKEND_DESCRIBE_TIMEOUT_NS, inherit_env) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    match resp {
+        backend_sdk.WireResponse.Described { desc } => {
+            match backend_sdk.validate_descriptor(desc) {
+                .Ok(()) => .Ok(desc)
+                .Err(why) => .Err(why)
+            }
+        }
+        backend_sdk.WireResponse.Failed { diagnostics } => {
+            if diagnostics.len() > 0u64 {
+                .Err("backend describe failed: ${diagnostics[0].message}")
+            } else {
+                .Err("backend describe failed with no diagnostic message")
+            }
+        }
+        backend_sdk.WireResponse.Compiled { .. } => .Err("backend protocol error: expected Described response to Describe request")
+    }
+}
+
+/// Run a `Compile` request against a pluggable external backend binary.
+pub fn backend_compile(
+    bin_path: str,
+    move req: backend_sdk.CompileRequest,
+    inherit_env: bool,
+) -> Result<backend_sdk.WireResponse, str> needs { std.sys.Process } {
+    backend_rpc(bin_path, backend_sdk.WireRequest.Compile { req: move req }, BACKEND_COMPILE_TIMEOUT_NS, inherit_env)
+}

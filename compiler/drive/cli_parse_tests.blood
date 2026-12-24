@@ -1333,6 +1333,7 @@ priv fn sample_argv_for_flag(verb: str, flag: str) -> Vec<str> {
         if flag == "--rt-prefix" { return ["build", "app.main", "-o", "out", "--cdylib", "--rt-prefix", "app"] }
         if flag == "--state-type" { return ["build", "app.main", "-o", "out", "--state-type", "app.S"] }
         if flag == "--target" { return ["build", "app.main", "-o", "out", "--target", "x86_64-unknown-linux-gnu"] }
+        if flag == "--backend" { return ["build", "app.main", "-o", "out", "--target", "mcs51", "--backend", "../blood-backend-mcs51"] }
         return ["build", "app.main", "-o", "out", flag.clone()]
     }
     if verb == "profile" {
@@ -3297,3 +3298,43 @@ test "cli_parse: perf_flag_takes_value matches GLOBAL_FLAGS and VERB_SPECS" {
         assert !blood.diag.perf_flag_takes_value(spec.verb, "--nonexistent")
     }
 }
+
+test "cli_parse: build --backend requires --target, accepts external targets, and refuses built-in LLVM targets" {
+    match pa(["build", "app.main", "--target", "mcs51", "--backend", "../blood-backend-mcs51"])?.cmd {
+        Command.Build { target, backend, .. } => {
+            assert target == "mcs51"
+            assert backend == Option<str>.Some("../blood-backend-mcs51")
+        }
+        _ => assert false
+    }
+    match pa(["build", "--target", "ebpf", "--backend=github:elithrar/blood-backend-ebpf@v0.1.0"])?.cmd {
+        Command.Build { target, backend, .. } => {
+            assert target == "ebpf"
+            assert backend == Option<str>.Some("github:elithrar/blood-backend-ebpf@v0.1.0")
+        }
+        _ => assert false
+    }
+    // --backend without --target is refused.
+    assert try { let _ = pa(["build", "app.main", "--backend", "../b"])?; false } catch {
+        CliError.BadOperand { verb: "build", arg: "--backend", want, refusal: true } => want.contains("--target")
+        _ => ?
+    }
+    // Empty --backend spec is refused.
+    assert try { let _ = pa(["build", "app.main", "--target", "mcs51", "--backend", "   "])?; false } catch {
+        CliError.BadOperand { verb: "build", .. } => true
+        _ => ?
+    }
+    // Built-in LLVM target cannot be overridden with --backend.
+    for llvm_t in ["linux-x64", "x86_64-unknown-linux-gnu", "wasm32"] {
+        assert try { let _ = pa(["build", "app.main", "--target", llvm_t.clone(), "--backend", "../b"])?; false } catch {
+            CliError.BadOperand { verb: "build", arg: "--backend", want, refusal: true } => want.contains("built-in LLVM backend")
+            _ => ?
+        }
+    }
+    // --backend is rejected on other verbs.
+    assert try { let _ = pa(["check", "--backend", "../b"])?; false } catch {
+        CliError.UnknownFlag { .. } => true
+        _ => ?
+    }
+}
+

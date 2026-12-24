@@ -1,0 +1,611 @@
+/// Resolution, trust/capability verification, Git fetching, BLAKE3 content hashing, and cached
+/// host compilation for pluggable external Blood compiler backends (`namespace blood.drive`).
+namespace blood.drive;
+
+/// One backend declaration discovered from local workspace/package manifests (never fetched deps).
+pub struct DeclaredBackend {
+    pub spec: blood.drive_core.BackendSpec
+    /// Directory containing the manifest that declared this backend (anchor for `.Path`).
+    pub manifest_dir: str
+}
+
+/// One resolved, security-verified, host-compiled external backend ready for IPC.
+pub struct ResolvedExternalBackend {
+    pub name: str
+    pub bin_path: str
+    pub pkg_dir: str
+    pub tree_hash: str
+    pub inherit_env: bool
+    pub desc: backend_sdk.TargetDescriptor
+    pub caps: blood.drive_core.TargetCapabilities
+}
+
+/// Collect local `backends: [...]` declarations from the enclosing `package.blood` (highest
+/// precedence) and root `workspace.blood` / root `package.blood`. Never reads fetched third-party
+/// packages under `.blood/pkgs/`.
+pub fn collect_declared_backends(mut disk: blood.drive_core.Disk, root: str, launch_dir: str) -> Vec<DeclaredBackend> needs { std.os.Libc } {
+    let out: Vec<DeclaredBackend> = []
+    let seen = Set.new<str>()
+    let dirs: Vec<str> = []
+    if blood.drive_core.pkg_enclosing_package(mut disk, launch_dir) is blood.drive_core.EnclosingPkg.Package { dir } {
+        dirs.push(dir)
+    }
+    let clean_root = if root == "" { "." } else { root.clone() }
+    let has_root = for d in dirs { if d == clean_root { break true } } else { false }
+    if !has_root { dirs.push(clean_root.clone()) }
+
+    for dir in dirs {
+        let pkg_path = if dir == "." { "package.blood" } else { "$dir/package.blood" }
+        if (try blood.drive_core.pkg_read_package(mut disk, pkg_path)).ok() is Option.Some(mf) {
+            for b in mf.backends {
+                if seen.insert_str_view(b.name) {
+                    out.push(DeclaredBackend { spec: b.clone(), manifest_dir: dir.clone() })
+                }
+            }
+        }
+    }
+    let ws_path = if clean_root == "." { "workspace.blood" } else { "$clean_root/workspace.blood" }
+    if (try blood.drive_core.pkg_read_workspace(mut disk, ws_path)).ok() is Option.Some(ws) {
+        for b in ws.backends {
+            if seen.insert_str_view(b.name) {
+                out.push(DeclaredBackend { spec: b.clone(), manifest_dir: clean_root.clone() })
+            }
+        }
+    }
+    out
+}
+
+/// Return just the short target names of all declared external backends in the local checkout.
+pub fn declared_backend_names(mut disk: blood.drive_core.Disk, root: str, launch_dir: str) -> Vec<str> needs { std.os.Libc } {
+    [d.spec.name.clone() for d in collect_declared_backends(mut disk, root, launch_dir)]
+}
+
+priv fn backend_cap_allowed(c: blood.drive_core.Cap, allowed: [blood.drive_core.Cap]) -> bool {
+    for a in allowed {
+        if a == c { return true }
+    }
+    false
+}
+
+priv fn backend_cap_label(c: blood.drive_core.Cap) -> str {
+    match c {
+        blood.drive_core.Cap.Fs => ".Fs"
+        blood.drive_core.Cap.Net => ".Net"
+        blood.drive_core.Cap.Process => ".Process"
+        blood.drive_core.Cap.Env => ".Env"
+        blood.drive_core.Cap.Stdio => ".Stdio"
+        blood.drive_core.Cap.Tty => ".Tty"
+        blood.drive_core.Cap.Clock => ".Clock"
+        blood.drive_core.Cap.Random => ".Random"
+        blood.drive_core.Cap.Db => ".Db"
+        blood.drive_core.Cap.Scheduler => ".Scheduler"
+    }
+}
+
+priv fn backend_has_cap(list: [blood.drive_core.Cap], want: blood.drive_core.Cap) -> bool {
+    for c in list {
+        if c == want { return true }
+    }
+    false
+}
+
+/// Enforce Blood's default-deny trust boundary on an external backend package before building or
+/// running it:
+/// - Must be `PackageTrust.User` (never `.Compiler` or `.Std`).
+/// - Must explicitly declare `caps: [...]` (no implicit ambient capability derivation).
+/// - Every declared capability in `mf.caps`, `mf.deps[*].caps`, and `mf.grants[*].caps` must fit
+///   inside `spec.effective_caps()` (defaults to `[.Stdio]`).
+/// - Declaring `mf.ffi`, any `mf.deps[*].allow_ffi` / `allow_callbacks`, or any
+///   `mf.grants[*].allow_ffi` / `allow_callbacks` is refused unless `spec.allow_ffi == true`.
+/// - Must declare a non-empty executable `entry`.
+pub fn verify_backend_manifest(
+    pkg_dir: str,
+    mf: blood.drive_core.PackageManifest,
+    spec: blood.drive_core.BackendSpec,
+) -> Result<str, str> {
+    if !(mf.trust is blood.PackageTrust.User) {
+        return .Err("external backend '${spec.name}' at '$pkg_dir' must use User trust, not elevated trust")
+    }
+    let Option.Some(pkg_caps) = mf.caps else {
+        return .Err("external backend '${spec.name}' at '$pkg_dir/package.blood' must explicitly declare `caps: [...]` (for example `caps: [.Stdio]`); pluggable backends cannot derive implicit host capabilities")
+    }
+    let allowed = spec.effective_caps()
+    let denied: Vec<str> = []
+    for c in pkg_caps {
+        if !backend_cap_allowed(c, allowed.view_of()) {
+            denied.push(backend_cap_label(c))
+        }
+    }
+    if denied.len() > 0u64 {
+        return .Err("external backend '${spec.name}' requires capabilities [${std.text.join(denied, ", ")}] beyond its granted ceiling; approve them explicitly in `Backend { name: \"${spec.name}\", caps: [...], .. }`")
+    }
+    if mf.ffi is Option.Some(_) && !spec.allow_ffi {
+        return .Err("external backend '${spec.name}' declares native FFI; approve it explicitly with `allow_ffi: true` on `Backend { name: \"${spec.name}\", .. }`")
+    }
+    for d in mf.deps {
+        let dep_denied: Vec<str> = []
+        for c in d.caps {
+            if !backend_cap_allowed(c, allowed.view_of()) {
+                dep_denied.push(backend_cap_label(c))
+            }
+        }
+        if dep_denied.len() > 0u64 {
+            return .Err("external backend '${spec.name}' grants dependency '${d.name}' capabilities [${std.text.join(dep_denied, ", ")}] beyond its granted ceiling; approve them explicitly in `Backend { name: \"${spec.name}\", caps: [...], .. }`")
+        }
+        if (d.allow_ffi || d.allow_callbacks.len() > 0u64) && !spec.allow_ffi {
+            return .Err("external backend '${spec.name}' enables native FFI on dependency '${d.name}'; approve it explicitly with `allow_ffi: true` on `Backend { name: \"${spec.name}\", .. }`")
+        }
+    }
+    for g in mf.grants {
+        let grant_denied: Vec<str> = []
+        for c in g.caps {
+            if !backend_cap_allowed(c, allowed.view_of()) {
+                grant_denied.push(backend_cap_label(c))
+            }
+        }
+        if grant_denied.len() > 0u64 {
+            return .Err("external backend '${spec.name}' grants transitive capabilities [${std.text.join(grant_denied, ", ")}] via [${std.text.join(g.via, ", ")}] beyond its granted ceiling")
+        }
+        if (g.allow_ffi || g.allow_callbacks.len() > 0u64) && !spec.allow_ffi {
+            return .Err("external backend '${spec.name}' enables transitive native FFI via [${std.text.join(g.via, ", ")}]; approve it explicitly with `allow_ffi: true` on `Backend { name: \"${spec.name}\", .. }`")
+        }
+    }
+    let entry = mf.entry.trim()
+    if entry == "" {
+        return .Err("external backend '${spec.name}' at '$pkg_dir/package.blood' has no `entry:` field; add `entry: \"${mf.name}.main\"`")
+    }
+    .Ok(entry)
+}
+
+priv fn backend_fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.exists(path)).ok() ?? false
+}
+
+priv fn backend_collect_source_paths(base: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let dir = if rel == "" { base.clone() } else { "$base/$rel" }
+    let entries = (try std.sys.Fs.list(dir)).ok() ?? return
+    let names: Vec<str> = [e.name.clone() for e in entries if !e.name.starts_with(".")]
+    names.sort()
+    for name in names {
+        let child_rel = if rel == "" { name.clone() } else { "$rel/$name" }
+        let is_dir = for e in entries {
+            if e.name == name { break (e.kind is std.sys.FileKind.Dir) }
+        } else { false }
+        if is_dir {
+            if name == "target" || name == ".blood" || name == ".git" { continue }
+            backend_collect_source_paths(base, child_rel, mut out)
+        } else if name.ends_with(".blood") || name == "package.lock" {
+            out.push(child_rel)
+        }
+    }
+}
+
+/// Content-addressed BLAKE3 hex digest over a backend package's `.blood` files, `package.lock`,
+/// any locally staged `backend_sdk` sources, and the active compiler emitter identity (so editing
+/// the backend, the SDK, or upgrading `blood` triggers an automatic rebuild of the cached binary).
+priv fn backend_tree_digest_hex(
+    pkg_dir: str,
+    sdk_dir_opt: Option<str>,
+    identity: blood.emit.BinaryIdentity,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let rels: Vec<str> = []
+    backend_collect_source_paths(pkg_dir, "", mut rels)
+    rels.sort()
+    if rels.len() == 0u64 {
+        return .Err("external backend directory '$pkg_dir' contains no .blood files")
+    }
+    let h = std.hash.Blake3.derive_key("blood.pluggable-backend.v1")
+    let id_bytes: Vec<u8> = []
+    bind.Pack.pack(identity.emitter, mut id_bytes.items)
+    h.update(id_bytes.view_of())
+    for rel in rels {
+        h.update(std.bytes.of_str(rel).view_of())
+        h.update([0u8])
+        let full = "$pkg_dir/$rel"
+        let data = (try std.sys.Fs.read(full)).ok() ?? return .Err("cannot read external backend source '$full'")
+        h.update(data.view_of())
+        h.update([0u8])
+    }
+    if sdk_dir_opt is Option.Some(sdk_dir) {
+        let sdk_rels: Vec<str> = []
+        backend_collect_source_paths(sdk_dir, "", mut sdk_rels)
+        sdk_rels.sort()
+        h.update(std.bytes.of_str("__backend_sdk__").view_of())
+        h.update([0u8])
+        for rel in sdk_rels {
+            if rel.ends_with("_tests.blood") { continue }
+            h.update(std.bytes.of_str(rel).view_of())
+            h.update([0u8])
+            let full = "$sdk_dir/$rel"
+            let data = (try std.sys.Fs.read(full)).ok() ?? return .Err("cannot read backend_sdk source '$full'")
+            h.update(data.view_of())
+            h.update([0u8])
+        }
+    }
+    let raw = h.finish()
+    let hex_chars = "0123456789abcdef"
+    let out: str = ""
+    for i in 0..32u64 {
+        let b = raw[i]
+        let hi = (b >> 4u8).to_u64()
+        let lo = (b & 0xfu8).to_u64()
+        out.push(hex_chars[hi..hi + 1u64])
+        out.push(hex_chars[lo..lo + 1u64])
+    }
+    .Ok(out)
+}
+
+/// Parse an ad-hoc `--backend SPEC` CLI string into a [[blood.drive_core.DepSource]].
+/// Supports `github:owner/repo[@ref]`, `https://...`, `file://...`, or a local directory path.
+pub fn parse_cli_backend_spec(spec: str) -> Result<blood.drive_core.DepSource, str> {
+    let trimmed = spec.trim()
+    if trimmed == "" {
+        return .Err("empty --backend specification")
+    }
+    if trimmed.starts_with("github:") {
+        let (url, rev, tag, branch) = try {
+            pkg_normalize_github_git_source(trimmed, "", "", "")?
+        } catch {
+            PkgFault { why } => return .Err(why)
+        }
+        return .Ok(blood.drive_core.DepSource.Git { url, rev, tag, branch })
+    }
+    if trimmed.starts_with("https://") || trimmed.starts_with("file://") {
+        return .Ok(blood.drive_core.DepSource.Git { url: trimmed.clone() })
+    }
+    .Ok(blood.drive_core.DepSource.Path { path: trimmed.clone() })
+}
+
+/// Materialize `source` into a local directory path on disk containing `package.blood`.
+priv fn resolve_backend_source_dir(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    anchor_dir: str,
+    name: str,
+    source: blood.drive_core.DepSource,
+    offline: bool,
+) -> Result<str, str> needs { std.os.Libc, std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    match source {
+        blood.drive_core.DepSource.Path { path } => {
+            let joined = if blood.drive_core.path_is_abs(path) {
+                path.clone()
+            } else if anchor_dir == "" || anchor_dir == "." {
+                path.clone()
+            } else {
+                "$anchor_dir/$path"
+            }
+            let norm = std.path.normalize_in(flavor, joined)
+            let mf_path = "$norm/package.blood"
+            if !backend_fs_exists(mf_path) {
+                return .Err("external backend '$name' at '$norm' has no package.blood")
+            }
+            .Ok(norm)
+        }
+        blood.drive_core.DepSource.Workspace => {
+            let clean_root = if root == "" { "." } else { root.clone() }
+            let ws_path = if clean_root == "." { "workspace.blood" } else { "$clean_root/workspace.blood" }
+            let ws = try { blood.drive_core.pkg_read_workspace(mut disk, ws_path)? } catch {
+                _ => return .Err("external backend '$name' uses .Workspace source, but no workspace.blood was found at '$clean_root'")
+            }
+            for member in ws.members {
+                let candidate = if clean_root == "." { member.clone() } else { "$clean_root/$member" }
+                let mf_path = "$candidate/package.blood"
+                if (try blood.drive_core.pkg_read_package(mut disk, mf_path)).ok() is Option.Some(mf) {
+                    if mf.name == name {
+                        return .Ok(std.path.normalize_in(flavor, candidate))
+                    }
+                }
+            }
+            .Err("external backend '$name' is not a member of workspace.blood")
+        }
+        blood.drive_core.DepSource.Blood => {
+            let cache = pkg_cache_root()
+            let pass = PkgCheckouts { offline }
+            defer { pkg_checkouts_drop(pass) }
+            let dep = blood.drive_core.LockedDep {
+                name: name.clone(),
+                url: PKG_OFFICIAL_REPO_URL.clone(),
+                ref: "refs/tags/v${blood.BLOOD_VERSION}",
+                rev: "refs/tags/v${blood.BLOOD_VERSION}",
+                hash: "",
+                path: "pkg/$name",
+            }
+            let fetched = try { pkg_fetch_in(cache, dep, true, mut pass)? } catch {
+                PkgFault { why } => return .Err("failed to fetch official backend '$name': $why")
+            }
+            let dir = try { pkg_cached(cache, fetched.hash)? } catch {
+                PkgFault { why } => return .Err("failed to locate cached backend '$name': $why")
+            }
+            .Ok(dir)
+        }
+        blood.drive_core.DepSource.Git { url, rev, tag, branch, hash, path, .. } => {
+            let cache = pkg_cache_root()
+            let pass = PkgCheckouts { offline }
+            defer { pkg_checkouts_drop(pass) }
+            let req_ref: str = if tag != "" { "refs/tags/$tag" } else if branch != "" { "refs/heads/$branch" } else { "" }
+            let req_rev: str = if rev != "" { rev.clone() } else if req_ref != "" { req_ref.clone() } else { "HEAD" }
+            let dep = blood.drive_core.LockedDep {
+                name: name.clone(),
+                url: url.clone(),
+                ref: req_ref,
+                rev: req_rev,
+                hash: hash.clone(),
+                path: path.clone(),
+            }
+            let fetched = try { pkg_fetch_in(cache, dep, true, mut pass)? } catch {
+                PkgFault { why } => return .Err("failed to fetch Git backend '$name' from '$url': $why")
+            }
+            if hash != "" && fetched.hash != hash {
+                return .Err("external backend '$name' hash mismatch: expected $hash, got ${fetched.hash}")
+            }
+            let dir = try { pkg_cached(cache, fetched.hash)? } catch {
+                PkgFault { why } => return .Err("failed to locate cached Git backend '$name': $why")
+            }
+            .Ok(dir)
+        }
+    }
+}
+
+priv fn backend_is_inside_workspace(root: str, pkg_dir: str) -> bool needs { std.sys.Fs } {
+    let abs_root = (try std.sys.Fs.resolve(if root == "" { "." } else { root })).ok() ?? return false
+    let abs_pkg = (try std.sys.Fs.resolve(pkg_dir)).ok() ?? return false
+    abs_pkg == abs_root || abs_pkg.starts_with("$abs_root/")
+}
+
+/// Locate the active Blood checkout's `pkg/backend_sdk` directory when staging a standalone
+/// external backend outside Blood's own workspace.
+priv fn backend_find_local_sdk_dir(root: str, self_bin: str) -> Option<str> needs { std.os.Libc, std.sys.Fs } {
+    let env_sdk = blood.drive_core.env_text("BLOOD_BACKEND_SDK").trim()
+    if env_sdk != "" && backend_fs_exists("$env_sdk/package.blood") {
+        return .Some(env_sdk)
+    }
+    let clean_root = if root == "" { "." } else { root.clone() }
+    if backend_fs_exists("$clean_root/pkg/backend_sdk/package.blood") {
+        return .Some("$clean_root/pkg/backend_sdk")
+    }
+    let flavor = std.path.host_flavor()
+    if (try std.path.parent_in(flavor, self_bin)).ok() is Option.Some(bin_dir) {
+        let sib = std.path.normalize_in(flavor, "$bin_dir/../pkg/backend_sdk")
+        if backend_fs_exists("$sib/package.blood") { return .Some(sib) }
+        let share = std.path.normalize_in(flavor, "$bin_dir/../share/blood/pkg/backend_sdk")
+        if backend_fs_exists("$share/package.blood") { return .Some(share) }
+    }
+    Option.None
+}
+
+priv fn backend_mkdir_all(dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path } => .Err("cannot create directory '$path': $kind")
+    }
+}
+
+priv fn backend_copy_blood_tree(src_dir: str, dst_dir: str, skip_tests: bool) -> Result<(), str> needs { std.sys.Fs } {
+    let rels: Vec<str> = []
+    backend_collect_source_paths(src_dir, "", mut rels)
+    match backend_mkdir_all(dst_dir) {
+        .Ok(()) => ()
+        .Err(e) => return .Err(e)
+    }
+    let flavor = std.path.host_flavor()
+    for rel in rels {
+        if skip_tests && rel.ends_with("_tests.blood") { continue }
+        let src_path = "$src_dir/$rel"
+        let dst_path = "$dst_dir/$rel"
+        if (try std.path.parent_in(flavor, dst_path)).ok() is Option.Some(pdir) {
+            match backend_mkdir_all(pdir) {
+                .Ok(()) => ()
+                .Err(e) => return .Err(e)
+            }
+        }
+        let bytes = (try std.sys.Fs.read(src_path)).ok() ?? return .Err("cannot read '$src_path'")
+        std.sys.Fs.write_atomic(dst_path, bytes.view_of()) ?? return .Err("cannot stage '$dst_path'")
+    }
+    .Ok(())
+}
+
+/// Inputs for compiling and caching one verified external backend host binary.
+priv struct BackendBuildSpec {
+    root: str
+    db: str
+    target_name: str
+    pkg_dir: str
+    entry: str
+    tree_hex: str
+    self_bin: str
+    sdk_dir_opt: Option<str>
+    offline: bool
+}
+
+/// Build (on cache miss) and return the cached host executable path for a verified external backend
+/// Blood package.
+priv fn ensure_backend_binary(spec: BackendBuildSpec) -> Result<str, str> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let short_hash = spec.tree_hex[0u64..16u64]
+    let cache_dir = "${spec.db}/backends/${spec.target_name}-${short_hash}"
+    let bin_path = "$cache_dir/backend"
+    if backend_fs_exists(bin_path) {
+        return .Ok(bin_path)
+    }
+    match backend_mkdir_all(cache_dir) {
+        .Ok(()) => ()
+        .Err(e) => return .Err(e)
+    }
+    let abs_cache_dir = (try std.sys.Fs.resolve(cache_dir)).ok() ?? cache_dir.clone()
+    let stage_bin = "$abs_cache_dir/backend.tmp"
+    let abs_bin = "$abs_cache_dir/backend"
+    let in_ws = backend_is_inside_workspace(spec.root, spec.pkg_dir) && backend_fs_exists("${spec.root}/workspace.blood")
+    let build_cwd: str = ""
+    let store_db: str = ""
+    if in_ws {
+        build_cwd = spec.root.clone()
+        store_db = if spec.db != "" { (try std.sys.Fs.resolve(spec.db)).ok() ?? spec.db.clone() } else { "$abs_cache_dir/store" }
+    } else if backend_fs_exists("${spec.pkg_dir}/workspace.blood") || backend_fs_exists("${spec.pkg_dir}/package.lock") {
+        build_cwd = spec.pkg_dir.clone()
+        store_db = "$abs_cache_dir/store"
+    } else if spec.sdk_dir_opt is Option.Some(sdk_dir) {
+        // Standalone external backend package on disk: stage a private workspace pairing the
+        // backend with the active compiler's pure `pkg/backend_sdk` so it compiles offline with
+        // zero mutation of the backend's own directory.
+        let ws_dir = "$abs_cache_dir/ws"
+        match backend_mkdir_all(ws_dir) {
+            .Ok(()) => ()
+            .Err(e) => return .Err(e)
+        }
+        let ws_text = "Workspace {\n    members: [\"backend_sdk\", \"backend\"]\n}\n"
+        std.sys.Fs.write_atomic("$ws_dir/workspace.blood", std.bytes.of_str(ws_text).view_of()) ?? return .Err("cannot write staged workspace.blood")
+        match backend_copy_blood_tree(sdk_dir, "$ws_dir/backend_sdk", true) {
+            .Ok(()) => ()
+            .Err(e) => return .Err(e)
+        }
+        // Rewrite batch globs in staged backend_sdk/package.blood so it loads cleanly standalone.
+        let staged_sdk_mf = "Package {\n    name: \"backend_sdk\"\n    src: \".\"\n    caps: []\n}\n"
+        std.sys.Fs.write_atomic("$ws_dir/backend_sdk/package.blood", std.bytes.of_str(staged_sdk_mf).view_of()) ?? return .Err("cannot write staged backend_sdk manifest")
+        match backend_copy_blood_tree(spec.pkg_dir, "$ws_dir/backend", true) {
+            .Ok(()) => ()
+            .Err(e) => return .Err(e)
+        }
+        build_cwd = ws_dir
+        store_db = "$abs_cache_dir/store"
+    } else {
+        build_cwd = spec.pkg_dir.clone()
+        store_db = "$abs_cache_dir/store"
+    }
+    let build_args: Vec<str> = ["build", "--dev", "--db", store_db]
+    if spec.offline { build_args.push("--offline") }
+    build_args.push(spec.entry.clone())
+    build_args.push("-o")
+    build_args.push(stage_bin.clone())
+    let cmd = std.sys.Command {
+        program: spec.self_bin.clone(),
+        args: build_args,
+        cwd: build_cwd,
+        env: Option<Vec<str>>.None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 180_000_000_000u64,
+    }
+    let out = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.Nonzero { output } => {
+            let msg = if output.stderr.trim() != "" { output.stderr.trim() } else { output.stdout.trim() }
+            return .Err("failed to compile external backend '${spec.target_name}' (${spec.entry} in ${spec.pkg_dir}):\n$msg")
+        }
+        std.sys.IoError { kind, path } => return .Err("failed to invoke blood compiler to build external backend '${spec.target_name}' ($path): $kind")
+    }
+    let _ = out
+    let renamed: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.rename(stage_bin, abs_bin)?
+        .Ok(())
+    } catch {
+        err => .Err(err)
+    }
+    if renamed is .Err(std.sys.IoError { kind, .. }) {
+        return .Err("failed installing cached external backend '${spec.target_name}' at '$abs_bin': $kind")
+    }
+    .Ok(abs_bin)
+}
+
+/// Request parameters for [[resolve_external_backend]].
+pub struct ExternalBackendQuery {
+    pub root: str
+    pub launch_dir: str
+    pub db: str
+    pub target: str
+    pub cli_backend: Option<str>
+    pub identity: blood.emit.BinaryIdentity
+    pub offline: bool
+}
+
+/// Resolve, verify, host-compile (with BLAKE3 cache), and `Describe`-handshake an external backend
+/// for `q.target` (if `q.cli_backend` is given or `q.target` matches a local `backends:` entry).
+/// Returns `.Ok(.None)` when `q.target` is a built-in LLVM target or not declared as an external
+/// backend.
+pub fn resolve_external_backend(
+    mut disk: blood.drive_core.Disk,
+    q: ExternalBackendQuery,
+) -> Result<Option<ResolvedExternalBackend>, str> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let trimmed = q.target.trim()
+    if trimmed == "" { return .Ok(.None) }
+    // Built-in LLVM targets always win and cannot be shadowed.
+    if (try blood.drive_core.Target.parse(trimmed)).ok() is Option.Some(_) {
+        return .Ok(.None)
+    }
+
+    let (spec, anchor_dir) = match q.cli_backend {
+        Option.Some(raw_spec) => {
+            let src = match parse_cli_backend_spec(raw_spec) {
+                .Ok(s) => s
+                .Err(e) => return .Err(e)
+            }
+            if !blood.drive_core.backend_target_name_ok(trimmed) {
+                return .Err("invalid external backend target name '$trimmed' (expected [a-z][a-z0-9_-]*)")
+            }
+            (blood.drive_core.BackendSpec { name: trimmed.clone(), source: src }, q.launch_dir.clone())
+        }
+        Option.None => {
+            let declared = collect_declared_backends(mut disk, q.root, q.launch_dir)
+            let found: Option<DeclaredBackend> = for d in declared {
+                if d.spec.name == trimmed { break Option.Some(d.clone()) }
+            } else { Option.None }
+            match found {
+                Option.Some(d) => (d.spec, d.manifest_dir)
+                Option.None => return .Ok(.None)
+            }
+        }
+    }
+
+    let pkg_dir = match resolve_backend_source_dir(mut disk, q.root, anchor_dir, spec.name, spec.source, q.offline) {
+        .Ok(d) => d
+        .Err(e) => return .Err(e)
+    }
+    let mf_path = "$pkg_dir/package.blood"
+    let mf = try { blood.drive_core.pkg_read_package(mut disk, mf_path)? } catch {
+        blood.drive_core.WorkspaceFault.Malformed { path, at } => return .Err("external backend '${spec.name}' manifest $path: $at")
+        blood.drive_core.WorkspaceFault.Missing { path } => return .Err("external backend '${spec.name}' missing manifest $path")
+        blood.drive_core.WorkspaceFault.Unreadable { path } => return .Err("external backend '${spec.name}' cannot read $path")
+    }
+    let entry = match verify_backend_manifest(pkg_dir, mf, spec) {
+        .Ok(e) => e
+        .Err(why) => return .Err(why)
+    }
+    let self_bin = std.os.self_path() ?? return .Err("cannot locate current blood executable to build external backend '${spec.name}'")
+    let sdk_dir_opt = backend_find_local_sdk_dir(q.root, self_bin)
+    let tree_hex = match backend_tree_digest_hex(pkg_dir, sdk_dir_opt, q.identity) {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    let build_spec = BackendBuildSpec {
+        root: q.root.clone(),
+        db: q.db.clone(),
+        target_name: spec.name.clone(),
+        pkg_dir: pkg_dir.clone(),
+        entry,
+        tree_hex: tree_hex.clone(),
+        self_bin,
+        sdk_dir_opt,
+        offline: q.offline,
+    }
+    let bin_path = match ensure_backend_binary(build_spec) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let eff_caps = spec.effective_caps()
+    let inherit_env = backend_has_cap(eff_caps.view_of(), blood.drive_core.Cap.Env) ||
+        backend_has_cap(eff_caps.view_of(), blood.drive_core.Cap.Process)
+    let desc = match backend_describe(bin_path, inherit_env) {
+        .Ok(d) => d
+        .Err(e) => return .Err(e)
+    }
+    let caps = blood.drive_core.target_capabilities_from_backend(desc.capabilities)
+    .Ok(.Some(ResolvedExternalBackend {
+        name: spec.name,
+        bin_path,
+        pkg_dir,
+        tree_hash: tree_hex,
+        inherit_env,
+        desc,
+        caps,
+    }))
+}

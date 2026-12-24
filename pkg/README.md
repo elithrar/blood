@@ -120,6 +120,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 ## Systems and testing
 
 - `abi`: C, Metal, WGSL and HLSL headers from Blood structs
+- `backend_sdk` (early): pure-Blood SDK, IR types and binary IPC protocol for pluggable external compiler backends
 - `binfmt`: ELF, Mach-O, PE, archives and DWARF line tables
 - `blood_core`: shared types for assets, snapshots and caches
 - `git` (early): reads a local Git repository: index, objects, refs, history, diffs and status

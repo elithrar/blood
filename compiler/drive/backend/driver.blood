@@ -1,0 +1,214 @@
+/// Driver orchestration for pluggable external backends: capability validation, default output
+/// naming, source collection, diagnostic formatting, and atomic artifact emission.
+namespace blood.drive;
+
+/// Validate `Command.Build` flags against a pluggable external backend's advertised
+/// [[blood.drive_core.TargetCapabilities]].
+pub fn external_backend_validate_flags(
+    ext: ResolvedExternalBackend,
+    kind: blood.drive_core.LinkKind,
+    emit_ir: bool,
+    emit_header: Option<str>,
+    lto: Option<blood.drive_core.LtoMode>,
+    pgo: Option<blood.drive_core.PgoMode>,
+    opt: Option<blood.drive_core.OptLevel>,
+    sanitizer: compiler.Sanitizer,
+    rt_prefix: str,
+    state_type: Option<str>,
+) -> Option<str> {
+    let c = ext.caps
+    let kind_ok = match kind {
+        blood.drive_core.LinkKind.Executable => c.exe
+        blood.drive_core.LinkKind.StaticLib => c.staticlib
+        blood.drive_core.LinkKind.CDylib => c.cdylib
+        blood.drive_core.LinkKind.Dylib => c.dylib
+        blood.drive_core.LinkKind.HostExport => c.host_export
+    }
+    if !kind_ok {
+        return .Some("external backend '${ext.name}' does not support the requested --emit output kind")
+    }
+    if emit_ir && !c.emit_ir {
+        return .Some("external backend '${ext.name}' does not support --emit ir")
+    }
+    if emit_header is Option.Some(_) && !c.emit_header {
+        return .Some("external backend '${ext.name}' does not support --emit-header")
+    }
+    if lto is Option.Some(_) && !c.lto {
+        return .Some("external backend '${ext.name}' does not support --lto")
+    }
+    if pgo is Option.Some(_) && !c.pgo {
+        return .Some("external backend '${ext.name}' does not support --pgo")
+    }
+    if opt is Option.Some(_) && !c.opt {
+        return .Some("external backend '${ext.name}' does not support --opt")
+    }
+    if !(sanitizer is compiler.Sanitizer.None) && !c.sanitizers {
+        return .Some("external backend '${ext.name}' does not support sanitizers")
+    }
+    if rt_prefix != "" || state_type is Option.Some(_) {
+        return .Some("external backend '${ext.name}' does not support host library hooks (--rt-prefix / --state-type)")
+    }
+    .None
+}
+
+/// Resolve the final output path and `emit_format` string for an external backend build using the
+/// backend's [[backend_sdk.TargetDescriptor.default_ext]] and `supported_formats`.
+pub fn external_backend_resolve_out(entry: str, out: str, desc: backend_sdk.TargetDescriptor) -> Result<(str, str), str> {
+    let final_out: str = if out.trim() != "" {
+        out.trim().clone()
+    } else {
+        let stem = cli_build_default_out_stem(entry) ?? return .Err("cannot derive a default output filename from entry '$entry'; pass `-o OUT`")
+        "$stem${desc.default_ext}"
+    }
+    let ext_dot: Option<u64> = for i in 0..final_out.len() {
+        let rev = final_out.len() - 1u64 - i
+        let b = final_out.byte(rev)
+        if b == '/' || b == '\\' { break Option<u64>.None }
+        if b == '.' { break Option<u64>.Some(rev) }
+    } else { Option<u64>.None }
+    let raw_fmt: str = match ext_dot {
+        Option.Some(pos) => if pos + 1u64 < final_out.len() { final_out[pos + 1u64..final_out.len()].clone() } else { "bin" }
+        Option.None => if desc.default_ext.starts_with(".") && desc.default_ext.len() > 1u64 {
+            desc.default_ext[1u64..desc.default_ext.len()].clone()
+        } else { "bin" }
+    }
+    let emit_format = if raw_fmt == "ihx" { "hex" } else { raw_fmt }
+    if desc.supported_formats.len() > 0u64 {
+        let supported = for sf in desc.supported_formats {
+            if sf == emit_format { break true }
+        } else { false }
+        if !supported {
+            return .Err("external backend '${desc.name}' does not support output format '$emit_format' (supported: ${std.text.join(desc.supported_formats, ", ")})")
+        }
+    }
+    .Ok((final_out, emit_format))
+}
+
+/// Choose the built-in frontend layout triple used during Blood's check/close phase for an
+/// external backend based on `desc.ptr_bits`.
+pub fn external_backend_layout_triple(desc: backend_sdk.TargetDescriptor) -> str {
+    if desc.ptr_bits <= 32u8 {
+        blood.drive_core.WASM32_UNKNOWN.triple()
+    } else {
+        blood.drive_core.host_target_triple()
+    }
+}
+
+priv fn external_diag_line(backend_name: str, d: backend_sdk.Diagnostic) -> str {
+    let sev = match d.level {
+        backend_sdk.DiagLevel.Error => "error"
+        backend_sdk.DiagLevel.Warning => "warning"
+        backend_sdk.DiagLevel.Note => "note"
+    }
+    if d.file != "" && d.line > 0u32 {
+        "${d.file}:${d.line}:${d.col}: $sev [$backend_name]: ${d.message}"
+    } else if d.file != "" {
+        "${d.file}: $sev [$backend_name]: ${d.message}"
+    } else {
+        "$sev [$backend_name]: ${d.message}"
+    }
+}
+
+/// Run the external backend `Compile` RPC, validate returned artifact suffixes against path
+/// traversal, atomically write primary and sidecar artifacts, and format the CLI result.
+pub fn external_backend_emit(
+    ext: ResolvedExternalBackend,
+    move prog_opt: Option<backend_sdk.IrProgram>,
+    move sources: Vec<backend_sdk.SourceUnit>,
+    entry: str,
+    out: str,
+    opt: Option<blood.drive_core.OptLevel>,
+    fmt: blood.diag.RenderFormat,
+    mut warnings: Vec<str>,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { HostRefusal } {
+    let (final_out, emit_format) = match external_backend_resolve_out(entry, out, ext.desc) {
+        .Ok(pair) => pair
+        .Err(why) => fail HostRefusal { text: why }
+    }
+    let opt_str: str = match opt {
+        Option.Some(blood.drive_core.OptLevel.O0) => "0"
+        Option.Some(blood.drive_core.OptLevel.O1) => "1"
+        Option.Some(blood.drive_core.OptLevel.O2) => "2"
+        Option.Some(blood.drive_core.OptLevel.O3) => "3"
+        Option.Some(blood.drive_core.OptLevel.Os) => "s"
+        Option.Some(blood.drive_core.OptLevel.Oz) => "z"
+        Option.None => ""
+    }
+    let req = backend_sdk.CompileRequest {
+        target: ext.name.clone(),
+        entry: entry.clone(),
+        out_path: final_out.clone(),
+        emit_format: emit_format.clone(),
+        opt_level: opt_str,
+        program: move prog_opt,
+        sources: move sources,
+    }
+    let resp = match backend_compile(ext.bin_path, move req, ext.inherit_env) {
+        .Ok(r) => r
+        .Err(why) => fail HostRefusal { text: why }
+    }
+    match resp {
+        backend_sdk.WireResponse.Described { .. } => {
+            fail HostRefusal { text: "external backend '${ext.name}' protocol error: expected Compiled response to Compile request" }
+        }
+        backend_sdk.WireResponse.Failed { diagnostics } => {
+            let lines: Vec<str> = [external_diag_line(ext.name, d) for d in diagnostics]
+            let msg = if lines.len() > 0u64 { std.text.join(lines, "\n") } else { "external backend '${ext.name}' failed with no diagnostic" }
+            fail HostRefusal { text: msg }
+        }
+        backend_sdk.WireResponse.Compiled { out: compiled } => {
+            for d in compiled.diagnostics {
+                if d.level is backend_sdk.DiagLevel.Error {
+                    fail HostRefusal { text: external_diag_line(ext.name, d) }
+                }
+                warnings.push(external_diag_line(ext.name, d))
+            }
+            if compiled.artifacts.len() == 0u64 {
+                fail HostRefusal { text: "external backend '${ext.name}' succeeded but returned zero artifacts" }
+            }
+            // Validate every artifact before touching disk so a rejected sidecar never leaves a
+            // partial primary output behind.
+            let seen_suffixes = Set.new<str>()
+            let has_primary = false
+            let primary_bytes: u64 = 0u64
+            for art in compiled.artifacts {
+                if !backend_sdk.artifact_suffix_ok(art.suffix) {
+                    fail HostRefusal { text: "external backend '${ext.name}' returned unsafe artifact suffix '${art.suffix}'" }
+                }
+                if !seen_suffixes.insert_str_view(art.suffix) {
+                    fail HostRefusal { text: "external backend '${ext.name}' returned duplicate artifact suffix '${art.suffix}'" }
+                }
+                if art.suffix == "" {
+                    has_primary = true
+                    primary_bytes = art.bytes.len()
+                }
+            }
+            if !has_primary {
+                fail HostRefusal { text: "external backend '${ext.name}' returned no primary artifact (suffix == \"\")" }
+            }
+            for art in compiled.artifacts {
+                if art.suffix == "" {
+                    std.sys.Fs.write_atomic(final_out, art.bytes.view_of()) ?? fail HostRefusal { text: "cannot write external backend artifact '$final_out'" }
+                } else {
+                    let dest = "$final_out${art.suffix}"
+                    std.sys.Fs.write_atomic(dest, art.bytes.view_of()) ?? fail HostRefusal { text: "cannot write external backend artifact '$dest'" }
+                }
+            }
+            if fmt is .Json {
+                "${blood.drive_core.json_obj([
+                    ("ok", "true"),
+                    ("target", blood.drive_core.json_str(ext.name)),
+                    ("backend", blood.drive_core.json_str("external")),
+                    ("out", blood.drive_core.json_str(final_out)),
+                    ("bytes", "$primary_bytes"),
+                    ("code", "${compiled.code_bytes}"),
+                    ("data", "${compiled.data_bytes}"),
+                ])}\n"
+            } else if compiled.summary != "" {
+                "ok: built $entry -> $final_out (${ext.name}, ${compiled.summary})\n"
+            } else {
+                "ok: built $entry -> $final_out (${ext.name}, $primary_bytes bytes)\n"
+            }
+        }
+    }
+}

@@ -139,6 +139,48 @@ pub struct Grant {
     allow_callbacks: Vec<str> = []
 }
 
+/// One pluggable external compiler backend declared in `package.blood` or `workspace.blood`.
+///
+/// Reuses `DepSource` so a backend package can live in the workspace (`.Workspace`), on disk
+/// (`.Path`), in the official toolchain repo (`.Blood`), or in a Git/GitHub repository
+/// (`.Git { url: "github:owner/repo@ref", hash: "blake3:..." }`). When `caps` is omitted, the
+/// backend defaults to `[Cap.Stdio]` only (stdin/stdout IPC pipe, zero filesystem/network/process
+/// access). `allow_ffi` defaults to `false`.
+pub struct BackendSpec {
+    pub name: str
+    pub source: DepSource = DepSource.Workspace
+    pub caps: Option<Vec<Cap>> = Option<Vec<Cap>>.None
+    pub allow_ffi: bool = false
+}
+
+/// Effective capability ceiling granted to `spec`: defaults to `[Cap.Stdio]` (pure IPC pipe)
+/// when omitted in the manifest, or the exact list declared when present.
+pub fn BackendSpec.effective_caps(spec: BackendSpec) -> Vec<Cap> {
+    match spec.caps {
+        Option.Some(list) => list.clone()
+        Option.None => [Cap.Stdio]
+    }
+}
+
+/// Whether `name` is a valid pluggable backend target identifier: starts with a lowercase ASCII
+/// letter, contains only `[a-z0-9_-]`, length `1..=32`, and does not shadow any built-in LLVM
+/// short target name.
+pub fn backend_target_name_ok(name: str) -> bool {
+    if name.len() == 0u64 || name.len() > 32u64 { return false }
+    let first = name.byte(0)
+    if !(first >= 'a' && first <= 'z') { return false }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok { return false }
+    }
+    for p in compiler.TARGET_PROFILES {
+        if p.spelling() == name { return false }
+    }
+    if name == "wasm32" || name == "wasi" || name == "wasip1" { return false }
+    true
+}
+
 /// A package: what it is called, what it may do, and what it depends on. `trust` is a claim
 /// only the root `workspace.blood` vouches for (`pkg_table`); a lone package is `User`.
 /// `caps` and `test_caps` are optional (Model B): a local package that writes neither derives its
@@ -163,6 +205,9 @@ pub struct PackageManifest {
     test_deps: Vec<DepSpec> = []
     /// Root-only approvals for transitive dependencies' authority (`Grant`); empty everywhere else.
     grants: Vec<Grant> = []
+    /// Optional pluggable external compiler backends declared for `blood build --target <name>`.
+    /// Honored for local checkout manifests only (ignored inside fetched external dependencies).
+    backends: Vec<BackendSpec> = []
     /// Optional root-only Blood compiler version pin (`X.Y.Z`, no leading `v`).
     /// Allowed only on standalone `package.blood`; rejected when `workspace.blood` is present.
     toolchain: str = ""
@@ -175,6 +220,8 @@ pub struct WorkspaceManifest {
     members: Vec<str>
     default: Vec<str> = []
     grants: Vec<Grant> = []
+    /// Workspace-wide pluggable external compiler backends declared for `blood build --target`.
+    backends: Vec<BackendSpec> = []
     /// Optional Blood compiler version pin (`X.Y.Z`, no leading `v`).
     toolchain: str = ""
 }
@@ -904,15 +951,53 @@ priv fn pkg_name_text(tree: blood.Surface, id: blood.SurfaceExprId) -> str fails
     v
 }
 
+/// One `Backend { .. }` value: declares a pluggable external compiler backend for `--target <name>`.
+priv fn pkg_backend(tree: blood.Surface, id: blood.SurfaceExprId) -> BackendSpec fails { ManifestError } {
+    let fields = pkg_fields(tree, id, "Backend", ["name", "source", "caps", "allow_ffi"])?
+    let at = tree.exprs[id.index()].span
+    let name = pkg_text(tree, pkg_need(tree, id, fields, "Backend", "name")?, "name")?
+    if !backend_target_name_ok(name) {
+        fail ManifestError.WrongShape {
+            at,
+            field: "name",
+            want: "a lowercase target name [a-z][a-z0-9_-]* (1..=32 chars) that does not shadow a built-in LLVM target",
+        }
+    }
+    let source = match pkg_field(fields, "source") {
+        .Some(src_id) => pkg_dep_source(tree, src_id)?
+        .None => DepSource.Workspace
+    }
+    let caps = pkg_caps_opt(tree, fields, "caps")?
+    let allow_ffi = pkg_flag(tree, fields, "allow_ffi")?
+    BackendSpec { name, source, caps, allow_ffi }
+}
+
+/// One `backends` list field on a `Package` or `Workspace`. Refuses duplicate target names so
+/// `--target <name>` always maps to one canonical backend.
+priv fn pkg_backend_list(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>) -> Vec<BackendSpec> fails { ManifestError } {
+    let ids = pkg_list(tree, fields, "backends", "a list of Backend")?
+    let out: Vec<BackendSpec> = []
+    let seen = Set.new<str>()
+    for id in ids {
+        let spec = pkg_backend(tree, id)?
+        if !seen.insert_str_view(spec.name) {
+            fail ManifestError.DuplicateKey { at: tree.exprs[id.index()].span, field: "backends", key: spec.name.clone() }
+        }
+        out.push(spec)
+    }
+    out
+}
+
 /// One `Package { .. }` value. A dep name written twice (including across `deps` and `test_deps`)
 /// is refused so each manifest gives one canonical edge per dependency name.
 priv fn pkg_package(tree: blood.Surface, id: blood.SurfaceExprId) -> PackageManifest fails { ManifestError } {
-    let fields = pkg_fields(tree, id, "Package", ["name", "trust", "version", "src", "entry", "caps", "test_caps", "ffi", "batches", "unloaded", "deps", "test_deps", "grants", "toolchain"])?
+    let fields = pkg_fields(tree, id, "Package", ["name", "trust", "version", "src", "entry", "caps", "test_caps", "ffi", "batches", "unloaded", "deps", "test_deps", "grants", "backends", "toolchain"])?
     let deps = pkg_dep_list(tree, fields, "deps", Set.new<str>())?
     let dep_names = Set.new<str>()
     for d in deps { let _ = dep_names.insert_str_view(d.name) }
     let test_deps = pkg_dep_list(tree, fields, "test_deps", dep_names)?
     let grants = pkg_grants(tree, fields)?
+    let backends = pkg_backend_list(tree, fields)?
     PackageManifest {
         name: pkg_name_text(tree, pkg_need(tree, id, fields, "Package", "name")?)?,
         trust: pkg_trust(tree, fields)?,
@@ -927,6 +1012,7 @@ priv fn pkg_package(tree: blood.Surface, id: blood.SurfaceExprId) -> PackageMani
         deps,
         test_deps,
         grants,
+        backends,
         toolchain: pkg_toolchain_field(tree, fields)?,
     }
 }
@@ -1011,7 +1097,7 @@ pub fn pkg_workspace_member_covers(members: Vec<str>, entry: str) -> bool {
 /// A `Workspace { .. }` file.
 pub fn pkg_workspace_decode(source: str) -> WorkspaceManifest fails { blood.Rejected, ManifestError } {
     let (tree, root) = blood.parse_data_expr(source)?
-    let fields = pkg_fields(tree, root, "Workspace", ["members", "default", "grants", "toolchain"])?
+    let fields = pkg_fields(tree, root, "Workspace", ["members", "default", "grants", "backends", "toolchain"])?
     let _ = pkg_need(tree, root, fields, "Workspace", "members")?
     let members = pkg_strs(tree, fields, "members")?
     let default: Vec<str> = []
@@ -1022,7 +1108,7 @@ pub fn pkg_workspace_decode(source: str) -> WorkspaceManifest fails { blood.Reje
         }
         default.push(entry)
     }
-    WorkspaceManifest { members, default, grants: pkg_grants(tree, fields)?, toolchain: pkg_toolchain_field(tree, fields)? }
+    WorkspaceManifest { members, default, grants: pkg_grants(tree, fields)?, backends: pkg_backend_list(tree, fields)?, toolchain: pkg_toolchain_field(tree, fields)? }
 }
 
 

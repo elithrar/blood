@@ -1,0 +1,223 @@
+/// Unit tests for pluggable external backend verification, CLI spec parsing, flag validation,
+/// default output naming, and layout triple selection (`namespace blood.drive`).
+namespace blood.drive;
+
+priv fn bt_sample_manifest() -> blood.drive_core.PackageManifest {
+    blood.drive_core.PackageManifest {
+        name: "demo_backend",
+        entry: "demo_backend.main",
+        caps: Option.Some([blood.drive_core.Cap.Stdio]),
+    }
+}
+
+priv fn bt_sample_spec() -> blood.drive_core.BackendSpec {
+    blood.drive_core.BackendSpec {
+        name: "mcs51",
+        source: blood.drive_core.DepSource.Path { path: "../blood-backend-mcs51" },
+    }
+}
+
+priv fn bt_sample_desc() -> backend_sdk.TargetDescriptor {
+    backend_sdk.TargetDescriptor {
+        name: "mcs51",
+        summary: "Intel 8051 (MCS-51)",
+        ptr_bits: 16u8,
+        endian: backend_sdk.Endian.Big,
+        default_ext: ".bin",
+        supported_formats: ["bin", "hex"],
+        wants_ir: true,
+        capabilities: backend_sdk.BackendCapabilities {
+            exe: true,
+            bare_metal: true,
+            opt: true,
+        },
+        run_refusal: "flash with stcgal",
+    }
+}
+
+test "verify_backend_manifest accepts default Stdio-only User backend and refuses privilege escalation" {
+    let spec = bt_sample_spec()
+    let ok_mf = bt_sample_manifest()
+    assert verify_backend_manifest("/tmp/b", ok_mf, spec) == Result<str, str>.Ok("demo_backend.main")
+
+    // Omitting `caps` (implicit Model B ambient authority) is refused.
+    let no_caps = blood.drive_core.PackageManifest { name: "b", entry: "b.main" }
+    match verify_backend_manifest("/tmp/b", no_caps, spec) {
+        .Err(msg) => assert msg.contains("must explicitly declare `caps: [...]`")
+        .Ok(_) => assert false
+    }
+
+    // Requesting .Fs or .Net beyond default [.Stdio] ceiling is refused.
+    let fs_mf = blood.drive_core.PackageManifest {
+        name: "b",
+        entry: "b.main",
+        caps: Option.Some([blood.drive_core.Cap.Stdio, blood.drive_core.Cap.Fs]),
+    }
+    match verify_backend_manifest("/tmp/b", fs_mf, spec) {
+        .Err(msg) => assert msg.contains(".Fs") && msg.contains("beyond its granted ceiling")
+        .Ok(_) => assert false
+    }
+
+    // Explicitly approving [.Stdio, .Fs] on BackendSpec allows it.
+    let spec_with_fs = blood.drive_core.BackendSpec {
+        name: "mcs51",
+        source: blood.drive_core.DepSource.Path { path: "../b" },
+        caps: Option.Some([blood.drive_core.Cap.Stdio, blood.drive_core.Cap.Fs]),
+    }
+    assert verify_backend_manifest("/tmp/b", fs_mf, spec_with_fs) == Result<str, str>.Ok("b.main")
+
+    // Elevated trust is refused.
+    let comp_mf = blood.drive_core.PackageManifest {
+        name: "b",
+        trust: blood.PackageTrust.Compiler,
+        entry: "b.main",
+        caps: Option.Some([blood.drive_core.Cap.Stdio]),
+    }
+    match verify_backend_manifest("/tmp/b", comp_mf, spec) {
+        .Err(msg) => assert msg.contains("User trust")
+        .Ok(_) => assert false
+    }
+
+    // Native FFI is refused unless allow_ffi: true.
+    let ffi_mf = blood.drive_core.PackageManifest {
+        name: "b",
+        entry: "b.main",
+        caps: Option.Some([blood.drive_core.Cap.Stdio]),
+        ffi: Option.Some(blood.drive_core.FfiSpec { symbols: ["c_fn"] }),
+    }
+    match verify_backend_manifest("/tmp/b", ffi_mf, spec) {
+        .Err(msg) => assert msg.contains("allow_ffi: true")
+        .Ok(_) => assert false
+    }
+    let spec_with_ffi = blood.drive_core.BackendSpec {
+        name: "mcs51",
+        source: blood.drive_core.DepSource.Path { path: "../b" },
+        allow_ffi: true,
+    }
+    assert verify_backend_manifest("/tmp/b", ffi_mf, spec_with_ffi) == Result<str, str>.Ok("b.main")
+
+    // Transitive dependency capability or FFI escalation inside mf.deps is refused.
+    let dep_cap_mf = blood.drive_core.PackageManifest {
+        name: "b",
+        entry: "b.main",
+        caps: Option.Some([blood.drive_core.Cap.Stdio]),
+        deps: [blood.drive_core.DepSpec { name: "sneaky", caps: [blood.drive_core.Cap.Net] }],
+    }
+    match verify_backend_manifest("/tmp/b", dep_cap_mf, spec) {
+        .Err(msg) => assert msg.contains("sneaky") && msg.contains(".Net")
+        .Ok(_) => assert false
+    }
+    let dep_ffi_mf = blood.drive_core.PackageManifest {
+        name: "b",
+        entry: "b.main",
+        caps: Option.Some([blood.drive_core.Cap.Stdio]),
+        deps: [blood.drive_core.DepSpec { name: "sneaky_c", allow_ffi: true }],
+    }
+    match verify_backend_manifest("/tmp/b", dep_ffi_mf, spec) {
+        .Err(msg) => assert msg.contains("sneaky_c") && msg.contains("allow_ffi: true")
+        .Ok(_) => assert false
+    }
+
+    // Transitive Grant capability or FFI escalation inside mf.grants is refused.
+    let grant_mf = blood.drive_core.PackageManifest {
+        name: "b",
+        entry: "b.main",
+        caps: Option.Some([blood.drive_core.Cap.Stdio]),
+        grants: [blood.drive_core.Grant { via: ["a", "b"], caps: [blood.drive_core.Cap.Process] }],
+    }
+    match verify_backend_manifest("/tmp/b", grant_mf, spec) {
+        .Err(msg) => assert msg.contains("transitive capabilities") && msg.contains(".Process")
+        .Ok(_) => assert false
+    }
+    let grant_ffi_mf = blood.drive_core.PackageManifest {
+        name: "b",
+        entry: "b.main",
+        caps: Option.Some([blood.drive_core.Cap.Stdio]),
+        grants: [blood.drive_core.Grant { via: ["a", "b"], allow_ffi: true }],
+    }
+    match verify_backend_manifest("/tmp/b", grant_ffi_mf, spec) {
+        .Err(msg) => assert msg.contains("transitive native FFI")
+        .Ok(_) => assert false
+    }
+
+    // Missing entry is refused.
+    let no_entry = blood.drive_core.PackageManifest {
+        name: "b",
+        caps: Option.Some([blood.drive_core.Cap.Stdio]),
+    }
+    match verify_backend_manifest("/tmp/b", no_entry, spec) {
+        .Err(msg) => assert msg.contains("no `entry:` field")
+        .Ok(_) => assert false
+    }
+}
+
+test "parse_cli_backend_spec parses local paths, GitHub shorthands, and Git URLs" {
+    match parse_cli_backend_spec("../blood-backend-mcs51") {
+        .Ok(blood.drive_core.DepSource.Path { path }) => assert path == "../blood-backend-mcs51"
+        _ => assert false
+    }
+    match parse_cli_backend_spec("github:elithrar/blood-backend-ebpf@v0.1.0") {
+        .Ok(blood.drive_core.DepSource.Git { url, tag, .. }) => {
+            assert url == "https://github.com/elithrar/blood-backend-ebpf.git"
+            assert tag == "v0.1.0"
+        }
+        _ => assert false
+    }
+    match parse_cli_backend_spec("https://example.com/backend.git") {
+        .Ok(blood.drive_core.DepSource.Git { url, .. }) => assert url == "https://example.com/backend.git"
+        _ => assert false
+    }
+    match parse_cli_backend_spec("   ") {
+        .Err(msg) => assert msg.contains("empty")
+        .Ok(_) => assert false
+    }
+}
+
+test "external_backend_validate_flags, external_backend_resolve_out, and layout triple honor descriptor capabilities" {
+    let desc = bt_sample_desc()
+    let ext = ResolvedExternalBackend {
+        name: "mcs51",
+        bin_path: "/tmp/backend",
+        pkg_dir: "/tmp/pkg",
+        tree_hash: "0123456789abcdef",
+        inherit_env: false,
+        desc: desc.clone(),
+        caps: blood.drive_core.target_capabilities_from_backend(desc.capabilities),
+    }
+    // Supported executable + --opt succeeds.
+    assert external_backend_validate_flags(ext, blood.drive_core.LinkKind.Executable, false, Option.None, Option.None, Option.None, Option.Some(blood.drive_core.OptLevel.Os), compiler.Sanitizer.None, "", Option.None) is Option.None
+    // Unsupported --lto, --pgo, --emit cdylib, --asan, --rt-prefix are refused cleanly.
+    assert external_backend_validate_flags(ext, blood.drive_core.LinkKind.CDylib, false, Option.None, Option.None, Option.None, Option.None, compiler.Sanitizer.None, "", Option.None) is Option.Some(_)
+    assert external_backend_validate_flags(ext, blood.drive_core.LinkKind.Executable, false, Option.None, Option.Some(blood.drive_core.LtoMode.Thin), Option.None, Option.None, compiler.Sanitizer.None, "", Option.None) is Option.Some(_)
+    assert external_backend_validate_flags(ext, blood.drive_core.LinkKind.Executable, false, Option.None, Option.None, Option.Some(blood.drive_core.PgoMode.Off), Option.None, compiler.Sanitizer.None, "", Option.None) is Option.Some(_)
+    assert external_backend_validate_flags(ext, blood.drive_core.LinkKind.Executable, false, Option.None, Option.None, Option.None, Option.None, compiler.Sanitizer.Address, "", Option.None) is Option.Some(_)
+    assert external_backend_validate_flags(ext, blood.drive_core.LinkKind.Executable, false, Option.None, Option.None, Option.None, Option.None, compiler.Sanitizer.None, "app", Option.None) is Option.Some(_)
+
+    // Default output derivation uses desc.default_ext and normalizes .ihx -> hex.
+    match external_backend_resolve_out("demo.main", "", desc) {
+        .Ok((path, fmt)) => assert path == "demo.bin" && fmt == "bin"
+        .Err(_) => assert false
+    }
+    match external_backend_resolve_out("demo.main", "/tmp/fw.ihx", desc) {
+        .Ok((path, fmt)) => assert path == "/tmp/fw.ihx" && fmt == "hex"
+        .Err(_) => assert false
+    }
+    match external_backend_resolve_out("demo.main", "/tmp/fw.elf", desc) {
+        .Err(msg) => assert msg.contains("does not support output format 'elf'")
+        .Ok(_) => assert false
+    }
+
+    // Pointer-width layout triple selection.
+    assert external_backend_layout_triple(desc) == blood.drive_core.WASM32_UNKNOWN.triple()
+    let desc64 = backend_sdk.TargetDescriptor {
+        name: "ebpf",
+        summary: "Linux eBPF",
+        ptr_bits: 64u8,
+        endian: backend_sdk.Endian.Little,
+        default_ext: ".o",
+        supported_formats: ["o"],
+        wants_ir: true,
+        capabilities: backend_sdk.BackendCapabilities { exe: true },
+    }
+    assert external_backend_layout_triple(desc64) == blood.drive_core.host_target_triple()
+}

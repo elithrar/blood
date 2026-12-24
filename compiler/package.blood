@@ -8,7 +8,7 @@ Package {
     name: "blood"
     trust: .Compiler
     caps: [.Net]
-    deps: [Dep { name: "verify" }, Dep { name: "diff", caps: [] }, Dep { name: "binfmt", caps: [] }, Dep { name: "blood_core", caps: [] }]
+    deps: [Dep { name: "verify" }, Dep { name: "diff", caps: [] }, Dep { name: "binfmt", caps: [] }, Dep { name: "blood_core", caps: [] }, Dep { name: "backend_sdk", caps: [] }]
     batches: [
         Batch { name: "bir", include: ["compiler/bir/*.blood"], exclude: ["compiler/bir/*_tests.blood"] }
         Batch { name: "codegen", include: ["compiler/codegen/*.blood"], exclude: ["compiler/codegen/*_tests.blood"] }

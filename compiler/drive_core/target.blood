@@ -54,11 +54,72 @@ pub const WASM32_WASI: Target = Target { parsed: compiler.ParsedTarget { target:
 /// ARM64 Android, API 28+ (Bionic libc).
 pub const ANDROID_ARM64: Target = Target { parsed: compiler.ParsedTarget { target: compiler.LlvmTarget.Aarch64Android, env: compiler.ParsedEnv.Android } }
 
-/// Why `Target.parse` rejected its text: it names no target Blood builds for.
+/// Why `Target.parse` or `BuildTarget.parse` rejected its text: it names no target Blood builds for.
 @derive(std.Eq, std.Show)
 pub enum TargetInvalid {
-    /// `text` is neither one of the eighteen short names nor a triple of a supported target.
+    /// `text` is neither a supported short name, a supported triple, nor a declared external backend.
     Unrecognized { text: str },
+}
+
+/// Which compiler backend lowers a [[BuildTarget]].
+@derive(std.Eq, std.Ord, std.Hash, std.Show, bind.Pack, Copy)
+pub enum TargetBackend {
+    /// Built-in Blood compiler frontend -> BIR -> LLVM IR -> libLLVM/Clang -> linker/archiver.
+    Llvm,
+    /// Out-of-process pluggable external Blood backend speaking the `backend_sdk` wire protocol.
+    External,
+}
+
+/// Declarative capability contract for one [[BuildTarget]]: drives CLI validation, default output
+/// naming, `blood run` eligibility, and cross-compilation diagnostics from a single table.
+@derive(std.Eq, std.Show, Copy)
+pub struct TargetCapabilities {
+    pub backend: TargetBackend,
+    pub exe: bool,
+    pub dylib: bool,
+    pub cdylib: bool,
+    pub staticlib: bool,
+    pub host_export: bool,
+    pub emit_ir: bool,
+    pub emit_header: bool,
+    pub linker_script: bool,
+    pub lto: bool,
+    pub pgo: bool,
+    pub opt: bool,
+    pub sanitizers: bool,
+    pub bare_metal: bool,
+    pub host_runnable: bool,
+}
+
+/// Project a pluggable backend's advertised [[backend_sdk.BackendCapabilities]] into the driver's
+/// canonical [[TargetCapabilities]] table.
+@budget(max_heap_allocs: 0)
+pub fn target_capabilities_from_backend(bc: backend_sdk.BackendCapabilities) -> TargetCapabilities {
+    TargetCapabilities {
+        backend: TargetBackend.External,
+        exe: bc.exe,
+        dylib: bc.dylib,
+        cdylib: bc.cdylib,
+        staticlib: bc.staticlib,
+        host_export: bc.host_export,
+        emit_ir: bc.emit_ir,
+        emit_header: bc.emit_header,
+        linker_script: bc.linker_script,
+        lto: bc.lto,
+        pgo: bc.pgo,
+        opt: bc.opt,
+        sanitizers: bc.sanitizers,
+        bare_metal: bc.bare_metal,
+        host_runnable: bc.host_runnable,
+    }
+}
+
+/// A canonical parsed CLI/build target across every compiler backend (all built-in LLVM targets
+/// plus declared pluggable external backends).
+@derive(std.Eq, std.Ord, std.Hash, std.Show, bind.Pack)
+pub enum BuildTarget {
+    Llvm { target: Target },
+    External { name: str },
 }
 
 /// The `compiler.TargetProfile` row for `t`, read directly from `compiler.TARGET_PROFILES`.
@@ -182,7 +243,142 @@ pub fn Target.triple(t: Target) -> str {
     t.parsed.triple()
 }
 
-/// The short target names accepted by `--target`, read directly from `compiler.TARGET_PROFILES`
+/// Capabilities of a built-in LLVM [[Target]].
+@budget(max_heap_allocs: 0)
+pub fn Target.capabilities(t: Target) -> TargetCapabilities {
+    if t.is_wasm() {
+        return TargetCapabilities {
+            backend: TargetBackend.Llvm,
+            exe: true,
+            dylib: false,
+            cdylib: true,
+            staticlib: false,
+            host_export: false,
+            emit_ir: true,
+            emit_header: true,
+            linker_script: false,
+            lto: true,
+            pgo: false,
+            opt: true,
+            sanitizers: false,
+            bare_metal: t.os() is compiler.TargetOsKind.Unknown,
+            host_runnable: false,
+        }
+    }
+    if t.is_apple_app() {
+        return TargetCapabilities {
+            backend: TargetBackend.Llvm,
+            exe: false,
+            dylib: false,
+            cdylib: false,
+            staticlib: true,
+            host_export: false,
+            emit_ir: true,
+            emit_header: true,
+            linker_script: false,
+            lto: true,
+            pgo: false,
+            opt: true,
+            sanitizers: false,
+            bare_metal: false,
+            host_runnable: false,
+        }
+    }
+    let staticlib = t.is_linux() || t.is_apple_arm64()
+    TargetCapabilities {
+        backend: TargetBackend.Llvm,
+        exe: true,
+        dylib: true,
+        cdylib: true,
+        staticlib,
+        host_export: true,
+        emit_ir: true,
+        emit_header: true,
+        linker_script: false,
+        lto: true,
+        pgo: true,
+        opt: true,
+        sanitizers: !t.is_windows() && !t.is_android(),
+        bare_metal: false,
+        host_runnable: !t.is_android(),
+    }
+}
+
+/// Parse a built-in LLVM target or one of the caller-declared external pluggable backend names.
+/// Built-in LLVM targets always take precedence and cannot be shadowed by external backends.
+pub fn BuildTarget.parse_with_external(text: str, external_names: [str]) -> BuildTarget fails { TargetInvalid } {
+    let name: str = text.trim()
+    if (try Target.parse(name)).ok() is Option.Some(t) {
+        return BuildTarget.Llvm { target: t }
+    }
+    for ext in external_names {
+        if ext == name {
+            return BuildTarget.External { name: name.clone() }
+        }
+    }
+    fail TargetInvalid.Unrecognized { text: name.clone() }
+}
+
+/// Which backend lowers `bt`.
+@budget(max_heap_allocs: 0)
+pub fn BuildTarget.backend(bt: BuildTarget) -> TargetBackend {
+    match bt {
+        BuildTarget.Llvm { .. } => TargetBackend.Llvm,
+        BuildTarget.External { .. } => TargetBackend.External,
+    }
+}
+
+/// Extract the underlying built-in LLVM [[Target]], or `None` for pluggable external backends.
+@budget(max_heap_allocs: 0)
+pub fn BuildTarget.llvm(bt: BuildTarget) -> Option<Target> {
+    match bt {
+        BuildTarget.Llvm { target } => .Some(target),
+        BuildTarget.External { .. } => .None,
+    }
+}
+
+/// Canonical target name (`aarch64-apple-darwin`, `x86_64-unknown-linux-musl`, or external name).
+pub fn BuildTarget.canonical_name(bt: BuildTarget) -> str {
+    match bt {
+        BuildTarget.Llvm { target } => target.triple(),
+        BuildTarget.External { name } => name.clone(),
+    }
+}
+
+/// Short CLI target name (`macos-arm64`, `linux-x86_64`, or external name).
+pub fn BuildTarget.short_name(bt: BuildTarget) -> str {
+    match bt {
+        BuildTarget.Llvm { target } => target.profile().spelling(),
+        BuildTarget.External { name } => name.clone(),
+    }
+}
+
+/// Whether `bt` is a cross-compilation target relative to `host`.
+@budget(max_heap_allocs: 0)
+pub fn BuildTarget.is_cross_from(bt: BuildTarget, host: Target) -> bool {
+    match bt {
+        BuildTarget.Llvm { target } => target != host,
+        BuildTarget.External { .. } => true,
+    }
+}
+
+/// Refusal message when a user attempts `blood run` on a target that cannot execute directly on
+/// `host` (such as an external pluggable backend target). `custom_refusal` overrides the default
+/// guidance when non-empty (from [[backend_sdk.TargetDescriptor.run_refusal]]).
+pub fn build_target_run_refusal(bt: BuildTarget, custom_refusal: str) -> Option<str> {
+    match bt {
+        BuildTarget.External { .. } => {
+            if custom_refusal.trim() != "" {
+                .Some(custom_refusal.trim().clone())
+            } else {
+                .Some("target '${bt.canonical_name()}' is an external backend target and cannot run directly on this host; build with `blood build --target ${bt.short_name()}`")
+            }
+        }
+        BuildTarget.Llvm { .. } => .None,
+    }
+}
+
+/// The short LLVM target names accepted by `--target`, read directly from `compiler.TARGET_PROFILES`
 /// so diagnostics never drift from the parser.
 pub fn supported_target_names() -> Vec<str> {
     let out: Vec<str> = []
@@ -196,4 +392,15 @@ pub fn supported_target_names() -> Vec<str> {
 /// every short name from `compiler.TARGET_PROFILES`.
 pub fn unrecognized_target_message(text: str) -> str {
     "unrecognized target '$text'\nsupported: ${std.text.join(supported_target_names(), ", ")} (or an LLVM triple such as x86_64-unknown-linux-musl)"
+}
+
+/// Diagnostic text for an unrecognized `--target` spelling when the current workspace also
+/// declares external pluggable backends.
+pub fn unrecognized_target_message_with_externals(text: str, external_names: [str]) -> str {
+    if external_names.len == 0u64 {
+        return unrecognized_target_message(text)
+    }
+    let names = supported_target_names()
+    for ext in external_names { names.push(ext.clone()) }
+    "unrecognized target '$text'\nsupported: ${std.text.join(names, ", ")} (or an LLVM triple such as x86_64-unknown-linux-musl)"
 }

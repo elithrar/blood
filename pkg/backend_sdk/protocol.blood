@@ -1,0 +1,305 @@
+/// Versioned binary IPC wire protocol between the Blood compiler driver and pluggable external
+/// backends (`namespace backend_sdk`).
+///
+/// Frame layout (all integers little-endian):
+/// - bytes `0..4`: ASCII magic `"BLBK"` (`[66, 76, 66, 75]`)
+/// - bytes `4..8`: `PROTOCOL_VERSION` (`u32 LE`)
+/// - bytes `8..12`: `payload_len` (`u32 LE`, `<= MAX_FRAME_BYTES - HEADER_BYTES`)
+/// - bytes `12..12+payload_len`: canonical `bind.Pack` payload (`WireRequest` or `WireResponse`)
+namespace backend_sdk;
+
+/// Current pluggable-backend IPC protocol version.
+pub const PROTOCOL_VERSION: u32 = 1u32
+
+/// Fixed 4-byte ASCII magic identifying a Blood pluggable-backend IPC frame (`"BLBK"`).
+pub const FRAME_MAGIC: [u8; 4] = [66u8, 76u8, 66u8, 75u8]
+
+/// Byte size of the frame header (`magic[4] + version[4] + payload_len[4]`).
+pub const HEADER_BYTES: u64 = 12u64
+
+/// Maximum total encoded frame size (matches `bind.MAX_PACK_BYTES`, 16 MiB).
+pub const MAX_FRAME_BYTES: u64 = bind.MAX_PACK_BYTES
+
+/// Maximum encoded payload size inside one frame.
+pub const MAX_PAYLOAD_BYTES: u64 = MAX_FRAME_BYTES - HEADER_BYTES
+
+/// Target byte order reported by a backend descriptor.
+@derive(std.Eq, std.Show, bind.Pack, Copy)
+pub enum Endian {
+    Little,
+    Big,
+}
+
+/// Declarative capability flags advertised by a pluggable backend during the `Describe` handshake.
+/// Projected directly into the compiler driver's unified `TargetCapabilities` table.
+@derive(std.Eq, std.Show, bind.Pack, Copy)
+pub struct BackendCapabilities {
+    pub exe: bool = true,
+    pub dylib: bool = false,
+    pub cdylib: bool = false,
+    pub staticlib: bool = false,
+    pub host_export: bool = false,
+    pub emit_ir: bool = false,
+    pub emit_header: bool = false,
+    pub linker_script: bool = false,
+    pub lto: bool = false,
+    pub pgo: bool = false,
+    pub opt: bool = false,
+    pub sanitizers: bool = false,
+    pub bare_metal: bool = true,
+    pub host_runnable: bool = false,
+}
+
+/// Metadata returned by a pluggable backend in response to `WireRequest.Describe`.
+@derive(std.Eq, std.Show, bind.Pack)
+pub struct TargetDescriptor {
+    pub name: str,
+    pub summary: str = "",
+    pub ptr_bits: u8 = 32u8,
+    pub endian: Endian = Endian.Little,
+    pub default_ext: str = ".bin",
+    pub supported_formats: Vec<str> = ["bin"],
+    /// Request the checked, monomorphized `IrProgram` projected from Blood's `ClosedBundle`.
+    pub wants_ir: bool = true,
+    /// Also request checked source file texts (for source-interleaved `.map` listings or
+    /// AST-level backends).
+    pub wants_sources: bool = false,
+    /// Optional custom refusal message for `blood run --target <name>`.
+    pub run_refusal: str = "",
+    pub capabilities: BackendCapabilities = BackendCapabilities {},
+}
+
+/// One checked source file unit, supplied when `TargetDescriptor.wants_sources` is `true`.
+@derive(std.Eq, std.Show, bind.Pack)
+pub struct SourceUnit {
+    pub name: str,
+    pub source: str,
+}
+
+/// Compile request sent from the Blood compiler driver to a pluggable backend.
+@derive(std.Eq, std.Show, bind.Pack)
+pub struct CompileRequest {
+    pub target: str,
+    pub entry: str,
+    pub out_path: str,
+    pub emit_format: str = "bin",
+    pub opt_level: str = "",
+    pub program: Option<IrProgram> = Option.None,
+    pub sources: Vec<SourceUnit> = [],
+}
+
+/// One output artifact returned by a pluggable backend.
+///
+/// `suffix == ""` writes to the exact requested `-o OUT` path; any non-empty `suffix` (such as
+/// `".map"`) writes to `"$OUT$suffix"`. Suffixes containing path separators, `..`, or NUL bytes
+/// are refused by [[artifact_suffix_ok]].
+@derive(std.Eq, std.Show, bind.Pack)
+pub struct Artifact {
+    pub suffix: str = "",
+    pub bytes: Vec<u8> = [],
+}
+
+/// Severity of one backend diagnostic.
+@derive(std.Eq, std.Show, bind.Pack, Copy)
+pub enum DiagLevel {
+    Error,
+    Warning,
+    Note,
+}
+
+/// Structured diagnostic returned by a pluggable backend for rendering in Blood's standard format.
+@derive(std.Eq, std.Show, bind.Pack)
+pub struct Diagnostic {
+    pub level: DiagLevel = DiagLevel.Error,
+    pub message: str,
+    pub file: str = "",
+    pub line: u32 = 0u32,
+    pub col: u32 = 0u32,
+}
+
+/// Successful compilation output returned by a pluggable backend.
+@derive(std.Eq, std.Show, bind.Pack)
+pub struct CompileOutput {
+    pub artifacts: Vec<Artifact> = [],
+    pub diagnostics: Vec<Diagnostic> = [],
+    pub summary: str = "",
+    pub code_bytes: u64 = 0u64,
+    pub data_bytes: u64 = 0u64,
+}
+
+/// Request message sent from compiler driver to backend process.
+@derive(std.Eq, std.Show, bind.Pack)
+pub enum WireRequest {
+    Describe,
+    Compile { req: CompileRequest },
+}
+
+/// Response message sent from backend process back to compiler driver.
+@derive(std.Eq, std.Show, bind.Pack)
+pub enum WireResponse {
+    Described { desc: TargetDescriptor },
+    Compiled { out: CompileOutput },
+    Failed { diagnostics: Vec<Diagnostic> },
+}
+
+/// Reasons decoding a wire frame can fail.
+@derive(std.Eq, std.Show, Copy)
+pub enum WireError {
+    Truncated,
+    BadMagic,
+    UnsupportedVersion { got: u32, want: u32 },
+    TooLarge { len: u64, max: u64 },
+    TrailingBytes { extra: u64 },
+    Malformed { at: u64 },
+}
+
+/// Human-readable description of a [[WireError]].
+pub fn wire_error_text(err: WireError) -> str {
+    match err {
+        WireError.Truncated => "truncated backend IPC frame",
+        WireError.BadMagic => "invalid backend IPC frame magic (expected BLBK)",
+        WireError.UnsupportedVersion { got, want } => "unsupported backend protocol version $got (compiler expects $want)",
+        WireError.TooLarge { len, max } => "backend IPC frame length $len exceeds maximum $max bytes",
+        WireError.TrailingBytes { extra } => "backend IPC frame has $extra trailing byte(s)",
+        WireError.Malformed { at } => "malformed backend IPC payload at byte offset $at",
+    }
+}
+
+/// Validate an [[Artifact.suffix]] before the driver writes it beside `-o OUT`.
+///
+/// Allows `""` (the primary output file) or a single dot-prefixed extension suffix (like `".map"`,
+/// `".lst"`, `".sym"`) containing only ASCII letters, digits, `.`, `_`, or `-`, with no path
+/// separators, no `..`, and no NUL bytes.
+pub fn artifact_suffix_ok(suffix: str) -> bool {
+    if suffix == "" { return true }
+    if !suffix.starts_with(".") || suffix.len() < 2u64 || suffix.len() > 32u64 { return false }
+    if suffix.contains("..") { return false }
+    for i in 0..suffix.len() {
+        let b = suffix.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+            (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Validate a [[TargetDescriptor]] returned by `Describe`.
+pub fn validate_descriptor(desc: TargetDescriptor) -> Result<(), str> {
+    if desc.name.trim() == "" {
+        return .Err("backend descriptor returned an empty target name")
+    }
+    if desc.ptr_bits != 8u8 && desc.ptr_bits != 16u8 && desc.ptr_bits != 32u8 && desc.ptr_bits != 64u8 {
+        return .Err("backend '${desc.name}' reported invalid ptr_bits=${desc.ptr_bits} (expected 8, 16, 32, or 64)")
+    }
+    if !artifact_suffix_ok(desc.default_ext) {
+        return .Err("backend '${desc.name}' reported unsafe default_ext '${desc.default_ext}'")
+    }
+    if !desc.wants_ir && !desc.wants_sources {
+        return .Err("backend '${desc.name}' must request at least one of wants_ir or wants_sources")
+    }
+    .Ok(())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn read_u32_le(bytes: [u8], at: u64) -> u32 {
+    let b0: u32 = bytes[at].to_u32()
+    let b1: u32 = bytes[at + 1u64].to_u32()
+    let b2: u32 = bytes[at + 2u64].to_u32()
+    let b3: u32 = bytes[at + 3u64].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+/// Wrap a raw `bind.Pack` payload in the `"BLBK"` + version + length header.
+pub fn wrap_frame(payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(HEADER_BYTES + payload.len)
+    for b in FRAME_MAGIC { out.push(b) }
+    push_u32_le(mut out, PROTOCOL_VERSION)
+    push_u32_le(mut out, payload.len.to_u32())
+    for i in 0..payload.len { out.push(payload[i]) }
+    out
+}
+
+/// Validate a `"BLBK"` frame header and return the payload slice bounds `(HEADER_BYTES, total_len)`.
+pub fn unwrap_frame_bounds(frame: [u8]) -> (u64, u64) fails { WireError } {
+    if frame.len > MAX_FRAME_BYTES {
+        fail WireError.TooLarge { len: frame.len, max: MAX_FRAME_BYTES }
+    }
+    if frame.len < HEADER_BYTES {
+        fail WireError.Truncated
+    }
+    for i in 0..4u64 {
+        if frame[i] != FRAME_MAGIC[i] {
+            fail WireError.BadMagic
+        }
+    }
+    let ver = read_u32_le(frame, 4u64)
+    if ver != PROTOCOL_VERSION {
+        fail WireError.UnsupportedVersion { got: ver, want: PROTOCOL_VERSION }
+    }
+    let plen: u64 = read_u32_le(frame, 8u64).to_u64()
+    if plen > MAX_PAYLOAD_BYTES {
+        fail WireError.TooLarge { len: plen, max: MAX_PAYLOAD_BYTES }
+    }
+    let total = HEADER_BYTES + plen
+    if frame.len < total {
+        fail WireError.Truncated
+    }
+    if frame.len > total {
+        fail WireError.TrailingBytes { extra: frame.len - total }
+    }
+    (HEADER_BYTES, total)
+}
+
+/// Encode a [[WireRequest]] into a framed byte buffer ready for stdin IPC.
+pub fn encode_request(req: WireRequest) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    bind.Pack.pack(req, mut payload.items)
+    wrap_frame(payload.view_of())
+}
+
+/// Decode a framed [[WireRequest]] byte slice.
+pub fn decode_request(frame: [u8]) -> WireRequest fails { WireError } {
+    let (lo, hi) = unwrap_frame_bounds(frame)?
+    let payload = frame[lo..hi]
+    let r = try { bind.reader(payload)? } catch {
+        bind.TooLarge { len, limit } => fail WireError.TooLarge { len, max: limit }
+    }
+    let msg = try {
+        let m = bind.Pack.unpack<WireRequest>(payload, mut r)?
+        bind.finished(payload, r)?
+        m
+    } catch {
+        std.Malformed { at } => fail WireError.Malformed { at }
+    }
+    msg
+}
+
+/// Encode a [[WireResponse]] into a framed byte buffer ready for stdout IPC.
+pub fn encode_response(resp: WireResponse) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    bind.Pack.pack(resp, mut payload.items)
+    wrap_frame(payload.view_of())
+}
+
+/// Decode a framed [[WireResponse]] byte slice.
+pub fn decode_response(frame: [u8]) -> WireResponse fails { WireError } {
+    let (lo, hi) = unwrap_frame_bounds(frame)?
+    let payload = frame[lo..hi]
+    let r = try { bind.reader(payload)? } catch {
+        bind.TooLarge { len, limit } => fail WireError.TooLarge { len, max: limit }
+    }
+    let msg = try {
+        let m = bind.Pack.unpack<WireResponse>(payload, mut r)?
+        bind.finished(payload, r)?
+        m
+    } catch {
+        std.Malformed { at } => fail WireError.Malformed { at }
+    }
+    msg
+}

@@ -3,6 +3,7 @@
 # sorted; tools/kaizen-check verifies this matches the package manifests.
 std
 compiler
+pkg/backend_sdk
 pkg/binfmt
 pkg/core
 pkg/diff

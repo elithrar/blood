@@ -1,0 +1,83 @@
+/// Trait interface, sans-I/O frame dispatcher, and embedded formatting helpers for pluggable
+/// Blood compiler backends (`namespace backend_sdk`).
+namespace backend_sdk;
+
+/// Contract every pluggable Blood compiler backend implements.
+///
+/// Keeping this trait pure (no ambient `needs` effects) lets backends run cleanly under Blood's
+/// default-deny `caps: [.Stdio]` trust ceiling and be unit-tested completely in-memory.
+pub trait Backend {
+    /// Advertise target metadata, layout width, output formats, and capabilities.
+    fn describe(b: Self) -> TargetDescriptor;
+    /// Lower a checked Blood program into target output artifacts.
+    fn compile(b: Self, req: CompileRequest) -> CompileOutput fails { Diagnostic };
+}
+
+/// Convenience constructor for an error-level [[Diagnostic]].
+pub fn error_diag(message: str) -> Diagnostic {
+    Diagnostic { level: DiagLevel.Error, message: message.clone() }
+}
+
+/// Dispatch one decoded [[WireRequest]] against `b`, converting backend `Diagnostic` failures into
+/// `WireResponse.Failed` so callers always receive a structured response.
+pub fn dispatch<B: Backend>(b: B, req: WireRequest) -> WireResponse {
+    match req {
+        WireRequest.Describe => WireResponse.Described { desc: b.describe() },
+        WireRequest.Compile { req: creq } => try {
+            WireResponse.Compiled { out: b.compile(creq)? }
+        } catch {
+            diag => WireResponse.Failed { diagnostics: [diag] }
+        },
+    }
+}
+
+/// End-to-end sans-I/O request handler: decodes one framed [[WireRequest]], dispatches it to `b`,
+/// and returns the framed [[WireResponse]] bytes. Never panics on malformed wire input.
+pub fn handle_frame<B: Backend>(b: B, frame: [u8]) -> Vec<u8> {
+    let resp = try {
+        let req = decode_request(frame)?
+        dispatch(b, req)
+    } catch {
+        err => WireResponse.Failed { diagnostics: [error_diag(wire_error_text(err))] }
+    }
+    encode_response(resp)
+}
+
+priv fn hex_nibble(n: u8) -> str {
+    match n & 0xfu8 {
+        0u8 => "0", 1u8 => "1", 2u8 => "2", 3u8 => "3",
+        4u8 => "4", 5u8 => "5", 6u8 => "6", 7u8 => "7",
+        8u8 => "8", 9u8 => "9", 10u8 => "A", 11u8 => "B",
+        12u8 => "C", 13u8 => "D", 14u8 => "E", _ => "F",
+    }
+}
+
+priv fn hex_byte(v: u8) -> str {
+    "${hex_nibble(v >> 4u8)}${hex_nibble(v)}"
+}
+
+/// Encode raw ROM bytes as standard Intel HEX (16-byte data records + EOF record), usable by
+/// 8-bit/16-bit embedded backends such as MCS-51, Z80, 6502, AVR, or custom ROM targets.
+pub fn intel_hex(rom: [u8]) -> str {
+    let lines: Vec<str> = []
+    let addr: u64 = 0u64
+    while addr < rom.len {
+        let rem = rom.len - addr
+        let count: u64 = if rem > 16u64 { 16u64 } else { rem }
+        let hi: u8 = ((addr >> 8u64) & 0xffu64).to_u8()
+        let lo: u8 = (addr & 0xffu64).to_u8()
+        let sum: u32 = count.to_u32() + hi.to_u32() + lo.to_u32()
+        let parts: Vec<str> = [":", hex_byte(count.to_u8()), hex_byte(hi), hex_byte(lo), "00"]
+        for i in 0..count {
+            let b = rom[addr + i]
+            sum = sum + b.to_u32()
+            parts.push(hex_byte(b))
+        }
+        let csum: u8 = ((0u32.wrapping_sub(sum)) & 0xffu32).to_u8()
+        parts.push(hex_byte(csum))
+        lines.push(std.text.join(parts, ""))
+        addr = addr + count
+    }
+    lines.push(":00000001FF")
+    "${std.text.join(lines, "\n")}\n"
+}
