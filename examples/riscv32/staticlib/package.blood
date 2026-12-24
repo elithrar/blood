@@ -1,0 +1,6 @@
+Package {
+    name: "rv32lib"
+    ffi: Ffi {
+        symbols: ["rv32_*"]
+    }
+}

@@ -1,4 +1,4 @@
-/// Single source of truth for Blood's eighteen machine profiles.
+/// Single source of truth for Blood's twenty LLVM machine profiles.
 ///
 /// Every target fact lives once in `TARGET_PROFILES` using pure `copy enum` fields (zero `str`
 /// fields, zero heap allocation, `@budget(max_heap_allocs: 0)` lookup). Both `compiler` (LLVM
@@ -49,7 +49,7 @@ pub fn AppleSdk.name(s: AppleSdk) -> str { apple_sdk_info(s).0 }
 /// The environment variable that overrides `s`'s SDK path (`BLOOD_IOS_SDK`, ...).
 pub fn AppleSdk.env_override(s: AppleSdk) -> str { apple_sdk_info(s).1 }
 
-/// The SDK `os` builds against, or `None` for Linux, Android, Windows and WebAssembly.
+/// The SDK `os` builds against, or `None` for Linux, Android, Windows, WebAssembly and bare-metal targets.
 @budget(max_heap_allocs: 0)
 pub fn compiler.apple_sdk(os: TargetOsKind) -> Option<AppleSdk> {
     match os {
@@ -63,7 +63,7 @@ pub fn compiler.apple_sdk(os: TargetOsKind) -> Option<AppleSdk> {
         TargetOsKind.VisionOsSimulator => .Some(AppleSdk.XrSimulator),
         TargetOsKind.WatchOs => .Some(AppleSdk.WatchOs),
         TargetOsKind.WatchOsSimulator => .Some(AppleSdk.WatchSimulator),
-        TargetOsKind.Linux | TargetOsKind.Android | TargetOsKind.Windows | TargetOsKind.Wasi | TargetOsKind.Unknown => .None,
+        TargetOsKind.Linux | TargetOsKind.Android | TargetOsKind.Windows | TargetOsKind.Wasi | TargetOsKind.Unknown | TargetOsKind.None => .None,
     }
 }
 
@@ -82,7 +82,7 @@ pub fn compiler.apple_os_runs_on_mac(os: TargetOsKind) -> bool {
         TargetOsKind.MacOs | TargetOsKind.MacCatalyst | TargetOsKind.IosSimulator
         | TargetOsKind.TvosSimulator | TargetOsKind.VisionOsSimulator | TargetOsKind.WatchOsSimulator => true,
         TargetOsKind.Ios | TargetOsKind.Tvos | TargetOsKind.VisionOs | TargetOsKind.WatchOs
-        | TargetOsKind.Linux | TargetOsKind.Android | TargetOsKind.Windows | TargetOsKind.Wasi | TargetOsKind.Unknown => false,
+        | TargetOsKind.Linux | TargetOsKind.Android | TargetOsKind.Windows | TargetOsKind.Wasi | TargetOsKind.Unknown | TargetOsKind.None => false,
     }
 }
 
@@ -162,7 +162,7 @@ priv fn apple_triple_floor(t: LlvmTarget) -> Option<AppleVersion> {
     triple_os_version(parts[2])
 }
 
-/// A native or WebAssembly build target: the canonical index into `TARGET_PROFILES`.
+/// A native, WebAssembly, or bare-metal LLVM build target: the canonical index into `TARGET_PROFILES`.
 @derive(std.Eq, std.Ord, std.Hash, std.Show, bind.Pack, Copy)
 pub enum LlvmTarget {
     Aarch64MacOs,
@@ -183,6 +183,8 @@ pub enum LlvmTarget {
     Aarch64Watchos,
     Aarch64WatchosSimulator,
     Aarch64Android,
+    Riscv32Imac,
+    Riscv32Imafc,
 }
 
 /// The instruction set a target's emitted code runs on.
@@ -191,18 +193,20 @@ pub enum TargetArch {
     Aarch64,
     X86_64,
     Wasm32,
+    Riscv32,
 }
 
-/// The canonical LLVM architecture token (`aarch64`, `x86_64`, `wasm32`).
+/// The canonical LLVM architecture token (`aarch64`, `x86_64`, `wasm32`, `riscv32`).
 pub fn TargetArch.llvm_name(a: TargetArch) -> str {
     match a {
         TargetArch.Aarch64 => "aarch64",
         TargetArch.X86_64 => "x86_64",
         TargetArch.Wasm32 => "wasm32",
+        TargetArch.Riscv32 => "riscv32",
     }
 }
 
-/// The operating system (or WebAssembly runtime) a target compiles and links for.
+/// The operating system (or freestanding/WebAssembly runtime) a target compiles and links for.
 @derive(std.Eq, std.Ord, std.Hash, std.Show, bind.Pack, Copy)
 pub enum TargetOsKind {
     MacOs,
@@ -210,6 +214,7 @@ pub enum TargetOsKind {
     Windows,
     Wasi,
     Unknown,
+    None,
     Ios,
     IosSimulator,
     MacCatalyst,
@@ -339,7 +344,11 @@ priv fn wasm_profile(target: LlvmTarget, os: TargetOsKind, blame_section: BlameS
     TargetProfile { target, arch: TargetArch.Wasm32, os, ptr_width: PtrWidth.B32, c_abi: CAbi.Wasm32, c_narrow_int_ext: CNarrowIntExt.SignZeroExt, c_bool_ext: CBoolExt.ZeroExt, obj_format: ObjFormat.Wasm, weak_strategy: WeakStrategy.WasmWeak, blame_section, errno: ErrnoKind.GlibcLocation, endian: Endian.Little }
 }
 
-pub const TARGET_PROFILES: [TargetProfile; 18] = [
+priv fn riscv32_profile(target: LlvmTarget, c_abi: CAbi) -> TargetProfile {
+    TargetProfile { target, arch: TargetArch.Riscv32, os: TargetOsKind.None, ptr_width: PtrWidth.B32, c_abi, c_narrow_int_ext: CNarrowIntExt.SignZeroExt, c_bool_ext: CBoolExt.ZeroExt, obj_format: ObjFormat.Elf, weak_strategy: WeakStrategy.ElfComdat, blame_section: BlameSection.Omitted, errno: ErrnoKind.GlibcLocation, endian: Endian.Little }
+}
+
+pub const TARGET_PROFILES: [TargetProfile; 20] = [
     apple_arm64_profile(LlvmTarget.Aarch64MacOs, TargetOsKind.MacOs),
     TargetProfile { target: LlvmTarget.X86_64MacOs, arch: TargetArch.X86_64, c_abi: CAbi.SysV64, ..apple_arm64_profile(LlvmTarget.Aarch64MacOs, TargetOsKind.MacOs) },
     linux_profile(LlvmTarget.X86_64Linux, TargetArch.X86_64, CAbi.SysV64, CNarrowIntExt.SignZeroExt, CBoolExt.ZeroExt),
@@ -358,6 +367,8 @@ pub const TARGET_PROFILES: [TargetProfile; 18] = [
     apple_arm64_profile(LlvmTarget.Aarch64Watchos, TargetOsKind.WatchOs),
     apple_arm64_profile(LlvmTarget.Aarch64WatchosSimulator, TargetOsKind.WatchOsSimulator),
     TargetProfile { target: LlvmTarget.Aarch64Android, arch: TargetArch.Aarch64, os: TargetOsKind.Android, ptr_width: PtrWidth.B64, c_abi: CAbi.Aapcs64, c_narrow_int_ext: CNarrowIntExt.None, c_bool_ext: CBoolExt.None, obj_format: ObjFormat.Elf, weak_strategy: WeakStrategy.ElfComdat, blame_section: BlameSection.DotBloodBlame, errno: ErrnoKind.BionicErrno, endian: Endian.Little },
+    riscv32_profile(LlvmTarget.Riscv32Imac, CAbi.Riscv32Ilp32),
+    riscv32_profile(LlvmTarget.Riscv32Imafc, CAbi.Riscv32Ilp32f),
 ]
 
 /// The zero-based index of `t` in `TARGET_PROFILES`.
@@ -382,6 +393,8 @@ priv fn target_profile_index(t: LlvmTarget) -> u64 {
         LlvmTarget.Aarch64Watchos => 15u64,
         LlvmTarget.Aarch64WatchosSimulator => 16u64,
         LlvmTarget.Aarch64Android => 17u64,
+        LlvmTarget.Riscv32Imac => 18u64,
+        LlvmTarget.Riscv32Imafc => 19u64,
     }
 }
 
@@ -411,21 +424,80 @@ priv fn target_names(t: LlvmTarget) -> (str, str) {
         LlvmTarget.Aarch64Watchos => ("watchos-arm64", "arm64-apple-watchos26.0"),
         LlvmTarget.Aarch64WatchosSimulator => ("watchos-sim-arm64", "arm64-apple-watchos10.0-simulator"),
         LlvmTarget.Aarch64Android => ("android-arm64", "aarch64-unknown-linux-android28"),
+        LlvmTarget.Riscv32Imac => ("riscv32imac", "riscv32imac-unknown-none-elf"),
+        LlvmTarget.Riscv32Imafc => ("riscv32imafc", "riscv32imafc-unknown-none-elf"),
     }
 }
 
-/// The short target spelling accepted by CLI flags (`macos-arm64`, `tvos-sim-arm64`, ...).
+/// The short target spelling accepted by CLI flags (`macos-arm64`, `riscv32imac`, ...).
 pub fn TargetProfile.spelling(p: TargetProfile) -> str { target_names(p.target).0 }
 
-/// The canonical LLVM triple for this target (`aarch64-apple-darwin`, `arm64-apple-tvos17.0`, ...).
+/// The canonical target triple for this target (`aarch64-apple-darwin`, `riscv32imac-unknown-none-elf`, ...).
 pub fn TargetProfile.triple(p: TargetProfile) -> str { target_names(p.target).1 }
 
-/// The default executable suffix (`".exe"`, `".wasm"`, or `""`).
+/// The LLVM backend triple accepted by `LLVMGetTargetFromTriple`, `target triple = ...`, and `clang --target=`.
+/// Targets whose canonical triple carries ISA extension suffixes (such as `riscv32imac-unknown-none-elf`
+/// and `riscv32imafc-unknown-none-elf`) normalize to LLVM's arch triple (`riscv32-unknown-none-elf`)
+/// while carrying their exact ISA and ABI in [[TargetProfile.llvm_features]] / [[TargetProfile.llvm_abi]].
+pub fn TargetProfile.llvm_triple(p: TargetProfile) -> str {
+    match p.target {
+        LlvmTarget.Riscv32Imac | LlvmTarget.Riscv32Imafc => "riscv32-unknown-none-elf",
+        _ => p.triple(),
+    }
+}
+
+/// Default LLVM `-mcpu` for targets that require a specific baseline CPU, or `""` when backend defaults apply.
+pub fn TargetProfile.llvm_cpu(p: TargetProfile) -> str {
+    match p.target {
+        LlvmTarget.Riscv32Imac | LlvmTarget.Riscv32Imafc => "generic-rv32",
+        _ => "",
+    }
+}
+
+/// Baseline LLVM `-mattr` target-feature string (`+m,+a,+c`, `+m,+a,+f,+c`), or `""` when none is fixed by the target.
+pub fn TargetProfile.llvm_features(p: TargetProfile) -> str {
+    match p.target {
+        LlvmTarget.Riscv32Imac => "+m,+a,+c",
+        LlvmTarget.Riscv32Imafc => "+m,+a,+f,+c",
+        _ => "",
+    }
+}
+
+/// LLVM module-flag `"target-abi"` value (`ilp32`, `ilp32f`), or `""` when LLVM infers the ABI from the triple alone.
+pub fn TargetProfile.llvm_abi(p: TargetProfile) -> str {
+    match p.target {
+        LlvmTarget.Riscv32Imac => "ilp32",
+        LlvmTarget.Riscv32Imafc => "ilp32f",
+        _ => "",
+    }
+}
+
+/// Clang `-march=` ISA string (`rv32imac`, `rv32imafc`), or `""` for targets without a fixed ISA march.
+pub fn TargetProfile.clang_march(p: TargetProfile) -> str {
+    match p.target {
+        LlvmTarget.Riscv32Imac => "rv32imac",
+        LlvmTarget.Riscv32Imafc => "rv32imafc",
+        _ => "",
+    }
+}
+
+/// The LLVM IR `target triple` string for `target`, preserving environment-specific spellings (such
+/// as `-musl` or versioned Apple/Android triples) from `raw` while normalizing ISA-suffixed
+/// triples (such as `riscv32imac-unknown-none-elf`) to LLVM's accepted backend triple.
+pub fn compiler.llvm_ir_triple(target: LlvmTarget, raw: str) -> str {
+    match target {
+        LlvmTarget.Riscv32Imac | LlvmTarget.Riscv32Imafc => "riscv32-unknown-none-elf",
+        _ => if raw != "" { raw.clone() } else { target_profile(target).llvm_triple() },
+    }
+}
+
+/// The default executable suffix (`".exe"`, `".wasm"`, `".elf"` on bare-metal ELF, or `""`).
 pub fn TargetProfile.exe_ext(p: TargetProfile) -> str {
     match p.obj_format {
         ObjFormat.Coff => ".exe",
         ObjFormat.Wasm => ".wasm",
-        ObjFormat.MachO | ObjFormat.Elf => "",
+        ObjFormat.MachO => "",
+        ObjFormat.Elf => if p.is_bare_metal() { ".elf" } else { "" },
     }
 }
 
@@ -439,24 +511,25 @@ pub fn TargetProfile.dylib_ext(p: TargetProfile) -> str {
     }
 }
 
-/// The test runner binary suffix (`".exe"`, `".wasm"`, or `".bin"`).
+/// The test runner binary suffix (`".exe"`, `".wasm"`, `".elf"` on bare-metal ELF, or `".bin"`).
 pub fn TargetProfile.test_bin_ext(p: TargetProfile) -> str {
     match p.obj_format {
         ObjFormat.Coff => ".exe",
         ObjFormat.Wasm => ".wasm",
-        ObjFormat.MachO | ObjFormat.Elf => ".bin",
+        ObjFormat.MachO => ".bin",
+        ObjFormat.Elf => if p.is_bare_metal() { ".elf" } else { ".bin" },
     }
 }
 
-/// The `std.os.Os` / `@target(os = ...)` tag bit index: `0` Linux (including Android), `1` Darwin
-/// (macOS and every Apple app destination), `2` Windows, `3` WASM. Android shares the Linux tag
-/// (matching Apple's app platforms sharing the Darwin tag), so no new `Os` variant or mask bit is
-/// introduced.
+/// Raw `std.os.target_os()` / `@target(os = ...)` OS family tag (`0` Linux/Android, `1` Darwin,
+/// `2` Windows, `3` Wasm/bare-metal freestanding). Bare-metal targets share `3u8` so `std.rt`
+/// selects its freestanding allocator and single-threaded runtime paths without host syscalls;
+/// compiler passes distinguish bare-metal from WebAssembly via `TargetOsKind.None` / `is_bare_metal()`.
 @budget(max_heap_allocs: 0)
 pub fn TargetProfile.os_tag(p: TargetProfile) -> u8 {
     if p.os is TargetOsKind.Linux || p.os is TargetOsKind.Android { 0u8 }
     else if p.os is TargetOsKind.Windows { 2u8 }
-    else if p.os is TargetOsKind.Wasi || p.os is TargetOsKind.Unknown { 3u8 }
+    else if p.os is TargetOsKind.Wasi || p.os is TargetOsKind.Unknown || p.os is TargetOsKind.None { 3u8 }
     else { 1u8 }
 }
 
@@ -472,11 +545,28 @@ pub fn TargetProfile.is_windows(p: TargetProfile) -> bool { p.os is TargetOsKind
 @budget(max_heap_allocs: 0)
 pub fn TargetProfile.is_wasm(p: TargetProfile) -> bool { p.obj_format is ObjFormat.Wasm }
 
+/// Whether this target runs on bare metal with no host OS or runtime (e.g. RV32 ELF).
+@budget(max_heap_allocs: 0)
+pub fn TargetProfile.is_bare_metal(p: TargetProfile) -> bool { p.os is TargetOsKind.None }
+
+/// Whether this target is 32-bit RISC-V.
+@budget(max_heap_allocs: 0)
+pub fn TargetProfile.is_riscv32(p: TargetProfile) -> bool { p.arch is TargetArch.Riscv32 }
+
+/// Whether this target has hardware single-precision floating-point (`F` extension / `ilp32f`).
+@budget(max_heap_allocs: 0)
+pub fn TargetProfile.has_hard_float_f32(p: TargetProfile) -> bool {
+    match p.target {
+        LlvmTarget.Riscv32Imac => false,
+        _ => true,
+    }
+}
+
 /// Whether this target is freestanding (no host OS libc; emits the freestanding runtime unit).
 @budget(max_heap_allocs: 0)
 pub fn TargetProfile.is_freestanding(p: TargetProfile) -> bool {
     match p.os {
-        TargetOsKind.Unknown => true,
+        TargetOsKind.Unknown | TargetOsKind.None => true,
         TargetOsKind.MacOs | TargetOsKind.Linux | TargetOsKind.Windows | TargetOsKind.Wasi
         | TargetOsKind.Ios | TargetOsKind.IosSimulator | TargetOsKind.MacCatalyst
         | TargetOsKind.Tvos | TargetOsKind.TvosSimulator
@@ -512,11 +602,19 @@ pub fn compiler.target_is_windows(t: LlvmTarget) -> bool { target_profile(t).is_
 @budget(max_heap_allocs: 0)
 pub fn compiler.target_is_wasm(t: LlvmTarget) -> bool { target_profile(t).is_wasm() }
 
-/// Whether `t` is freestanding (no host OS libc).
+/// Whether `t` runs on bare metal (`TargetOsKind.None`).
+@budget(max_heap_allocs: 0)
+pub fn compiler.target_is_bare_metal(t: LlvmTarget) -> bool { target_profile(t).is_bare_metal() }
+
+/// Whether `t` emits 32-bit RISC-V code.
+@budget(max_heap_allocs: 0)
+pub fn compiler.target_is_riscv32(t: LlvmTarget) -> bool { target_profile(t).is_riscv32() }
+
+/// Whether `t` is freestanding (no host OS libc: freestanding Wasm or bare-metal ELF).
 @budget(max_heap_allocs: 0)
 pub fn compiler.target_is_freestanding(t: LlvmTarget) -> bool { target_profile(t).is_freestanding() }
 
-/// The blame metadata section spelling (empty when omitted on Windows and freestanding wasm32).
+/// The blame metadata section spelling (empty when omitted on Windows and freestanding targets).
 pub fn TargetProfile.blame_section_name(p: TargetProfile) -> str {
     match p.blame_section {
         BlameSection.MachOText => "__TEXT,__blood_blame",
@@ -551,9 +649,10 @@ pub fn TargetProfile.uses_comdat(p: TargetProfile) -> bool {
 
 @derive(Copy)
 priv enum SuffixEmpty { Allow, Require }
-/// The C environment / ABI family is independent of the LLVM machine layout: Linux has two (`Gnu` and `Musl`), and Android uses `Android` (Bionic).
+/// The C environment / ABI family is independent of the LLVM machine layout: Linux has two (`Gnu`
+/// and `Musl`), Android uses `Android` (Bionic), and bare-metal ELF targets use `Elf`.
 @derive(std.Eq, std.Ord, std.Hash, std.Show, bind.Pack, Copy)
-pub enum ParsedEnv { Darwin, Gnu, Msvc, Wasm, Musl, Android }
+pub enum ParsedEnv { Darwin, Gnu, Msvc, Wasm, Musl, Android, Elf }
 
 /// Canonical validated build target: one `TARGET_PROFILES` machine profile plus its C environment,
 /// keeping Linux GNU and musl distinct while sharing LLVM lowering.
@@ -566,13 +665,18 @@ pub fn ParsedTarget.profile(t: ParsedTarget) -> TargetProfile {
     target_profile(t.target)
 }
 
-/// The canonical LLVM triple for `t`, preserving environment-specific spellings such as Linux musl.
+/// The canonical target triple for `t`, preserving environment-specific spellings such as Linux musl.
 pub fn ParsedTarget.triple(t: ParsedTarget) -> str {
     if t.env is ParsedEnv.Musl {
         if t.target is LlvmTarget.X86_64Linux { return "x86_64-unknown-linux-musl" }
         if t.target is LlvmTarget.Aarch64Linux { return "aarch64-unknown-linux-musl" }
     }
     t.profile().triple()
+}
+
+/// The LLVM backend triple for `t` (normalizing ISA-suffixed bare-metal triples to LLVM's arch triple).
+pub fn ParsedTarget.llvm_triple(t: ParsedTarget) -> str {
+    llvm_ir_triple(t.target, t.triple())
 }
 
 /// The vendor field of an LLVM triple. `Distro` is a Linux distribution's own vendor token as
@@ -602,19 +706,27 @@ priv fn triple_vendor_is_distro(part: str) -> bool {
         if !ok { return false }
     }
     if triple_vendor_named(part) is .Some(_) { return false }
-    if triple_arch_named(part) is .Some(_) { return false }
+    if triple_arch_spec(part) is .Some(_) { return false }
     if triple_os_with_unknown(part) is .Some(_) { return false }
     if triple_env_named(part) is .Some(_) { return false }
     part != "simulator" && part != "macabi"
 }
 
-priv fn triple_arch_named(part: str) -> Option<TargetArch> {
+/// Architecture token plus optional ISA-pinned C ABI (for `riscv32imac` vs `riscv32imafc`).
+@derive(Copy)
+priv struct ParsedArchSpec { priv arch: TargetArch, priv abi: Option<CAbi> }
+
+priv fn triple_arch_spec(part: str) -> Option<ParsedArchSpec> {
     if part == "aarch64" || part == "arm64" {
-        .Some(TargetArch.Aarch64)
+        .Some(ParsedArchSpec { arch: TargetArch.Aarch64, abi: .None })
     } else if part == "x86_64" || part == "amd64" {
-        .Some(TargetArch.X86_64)
+        .Some(ParsedArchSpec { arch: TargetArch.X86_64, abi: .None })
     } else if part == "wasm32" {
-        .Some(TargetArch.Wasm32)
+        .Some(ParsedArchSpec { arch: TargetArch.Wasm32, abi: .None })
+    } else if part == "riscv32imac" {
+        .Some(ParsedArchSpec { arch: TargetArch.Riscv32, abi: .Some(CAbi.Riscv32Ilp32) })
+    } else if part == "riscv32imafc" {
+        .Some(ParsedArchSpec { arch: TargetArch.Riscv32, abi: .Some(CAbi.Riscv32Ilp32f) })
     } else {
         .None
     }
@@ -649,6 +761,7 @@ priv fn triple_os_named(part: str) -> Option<TargetOsKind> {
     }
     if part == "linux" { Option.Some(TargetOsKind.Linux) }
     else if part == "windows" { Option.Some(TargetOsKind.Windows) }
+    else if part == "none" { Option.Some(TargetOsKind.None) }
     else if part == "wasi"
         || (part.starts_with("wasip") && triple_is_version_suffix(part, 5, SuffixEmpty.Require))
         || (part.starts_with("wasi") && triple_is_version_suffix(part, 4, SuffixEmpty.Require))
@@ -702,6 +815,8 @@ priv fn triple_env_named(part: str) -> Option<ParsedEnv> {
         .Some(ParsedEnv.Gnu)
     } else if part == "msvc" {
         .Some(ParsedEnv.Msvc)
+    } else if part == "elf" {
+        .Some(ParsedEnv.Elf)
     } else if triple_is_android_env(part) {
         .Some(ParsedEnv.Android)
     } else {
@@ -716,6 +831,7 @@ pub fn compiler.triple_default_env(os: TargetOsKind) -> ParsedEnv {
         TargetOsKind.Android => ParsedEnv.Android,
         TargetOsKind.Windows => ParsedEnv.Msvc,
         TargetOsKind.Wasi | TargetOsKind.Unknown => ParsedEnv.Wasm,
+        TargetOsKind.None => ParsedEnv.Elf,
         _ => ParsedEnv.Darwin,
     }
 }
@@ -728,6 +844,7 @@ priv fn triple_env_matches(os: TargetOsKind, env: ParsedEnv) -> bool {
         (TargetOsKind.Windows, ParsedEnv.Msvc) => true,
         (TargetOsKind.Wasi, ParsedEnv.Wasm) => true,
         (TargetOsKind.Unknown, ParsedEnv.Wasm) => true,
+        (TargetOsKind.None, ParsedEnv.Elf) => true,
         _ => false,
     }
 }
@@ -744,9 +861,9 @@ priv fn triple_shortcut(name: str) -> Option<LlvmTarget> {
     }
 }
 
-/// Parses a CLI short name (`macos-arm64`, `tvos-sim-arm64`, ...), bare WebAssembly alias
-/// (`wasm32`, `wasi`, `wasip1`), or any supported LLVM triple (including vendor and OS version
-/// suffixes). Surrounding whitespace is trimmed.
+/// Parses a CLI short name (`macos-arm64`, `riscv32imac`, `riscv32imafc`, ...), bare WebAssembly
+/// alias (`wasm32`, `wasi`, `wasip1`), or any supported LLVM triple (including vendor and OS
+/// version suffixes). Surrounding whitespace is trimmed.
 pub fn compiler.target_from_name_or_triple(text: str) -> Option<ParsedTarget> {
     let name: str = text.trim()
     for p in TARGET_PROFILES {
@@ -758,12 +875,13 @@ pub fn compiler.target_from_name_or_triple(text: str) -> Option<ParsedTarget> {
 }
 
 /// The unified LLVM triple parser: accepts the three bare WebAssembly aliases (`wasm32`, `wasi`,
-/// `wasip1`) and LLVM triples with any vendor (`apple`, `pc`, `unknown`, or on Linux a
+/// `wasip1`) and target triples with any vendor (`apple`, `pc`, `unknown`, or on Linux a
 /// distribution's own token such as `redhat`, `alpine` or `suse`) and numeric OS version
 /// suffix (`arm64-apple-darwin24.0.0`, `arm64-apple-macosx15.0`, `x86_64-pc-linux-gnu`,
-/// `x86_64-redhat-linux-gnu`, `wasm32-wasip2`). An Apple app triple may spell its version or
-/// omit it; `-simulator` selects the simulator slice and `-macabi` selects Mac Catalyst. Rejects
-/// short names like `wasm32-unknown` and unsupported combinations.
+/// `x86_64-redhat-linux-gnu`, `wasm32-wasip2`, `riscv32imac-unknown-none-elf`,
+/// `riscv32imafc-unknown-none-elf`). An Apple app triple may spell its version or omit it;
+/// `-simulator` selects the simulator slice and `-macabi` selects Mac Catalyst. Rejects short
+/// names like `wasm32-unknown` and unsupported combinations.
 pub fn compiler.target_from_triple(triple: str) -> Option<LlvmTarget> {
     let .Some(value) = parse_triple(triple.trim()) else { return .None }
     .Some(value.target)
@@ -776,7 +894,8 @@ priv fn parse_triple(name: str) -> Option<ParsedTarget> {
     let parts: Vec<str> = name.split("-")
     let n: u64 = parts.len()
     if n < 2 || n > 4 { return .None }
-    let .Some(arch) = triple_arch_named(parts[0]) else { return .None }
+    let .Some(arch_spec) = triple_arch_spec(parts[0]) else { return .None }
+    let arch = arch_spec.arch
     let vendor: ParsedVendor = ParsedVendor.None
     let os: TargetOsKind = TargetOsKind.Unknown
     let os_part: str = ""
@@ -843,7 +962,11 @@ priv fn parse_triple(name: str) -> Option<ParsedTarget> {
     }
     if !triple_env_matches(os, resolved_env) { return .None }
     for p in TARGET_PROFILES {
-        if p.arch == arch && p.os == os {
+        let abi_ok = match arch_spec.abi {
+            .Some(want) => p.c_abi == want,
+            .None => true,
+        }
+        if p.arch == arch && p.os == os && abi_ok {
             // An Apple app triple may name its version. One below the destination's canonical
             // floor is refused rather than silently raised; an omitted version takes the floor.
             if p.is_apple_app() {
@@ -871,7 +994,7 @@ pub fn compiler.target_ptr_width(t: LlvmTarget) -> PtrWidth {
     target_profile(t).ptr_width
 }
 
-/// `std.os.Os`'s tag for `t`: `0` Linux, `1` macOS, `2` Windows, `3` WASM.
+/// `@target` OS tag for `t`: `0` Linux, `1` macOS, `2` Windows, `3` WASM, `4` bare-metal none.
 @budget(max_heap_allocs: 0)
 pub fn target_os_tag(t: LlvmTarget) -> u8 {
     target_profile(t).os_tag()

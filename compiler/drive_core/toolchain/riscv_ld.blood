@@ -1,0 +1,187 @@
+/// Bare-metal ELF cross-linking through LLVM `ld.lld` (macOS and Linux hosts, zero cross-GCC).
+///
+/// Links bare-metal 32-bit RISC-V (`riscv32imac-unknown-none-elf`, `riscv32imafc-unknown-none-elf`)
+/// executables directly with `ld.lld --gc-sections -T <script>`, writing Blood's built-in QEMU
+/// `virt` RAM linker script into the exclusive link scratch directory whenever neither
+/// `--linker-script PATH` nor a package `-T` / `--script` flag is supplied.
+namespace blood.drive_core;
+
+/// Default bare-metal 32-bit RISC-V linker script targeting QEMU `virt` RAM (`0x80000000`, 128 MiB).
+/// Defines every startup and heap symbol expected by `compiler/llvm/runtime/riscv32.blood`
+/// (`_start` in `.text.init`, `__global_pointer$`, `__stack_top`, `__tdata_*`, `__tbss_*`,
+/// `__data_*`, `__bss_*`, `__blood_heap_start`, `__blood_heap_end`). Override for board flash/RAM
+/// layouts (e.g. ESP32-C6, RP2350) with `blood build --linker-script PATH`.
+pub const RISCV32_DEFAULT_LINKER_SCRIPT: str = "/* Default bare-metal 32-bit RISC-V linker script (QEMU virt RAM: 0x80000000, 128 MiB).\n   Override for flash/MCU memory maps with --linker-script PATH. */\nOUTPUT_ARCH(riscv)\nENTRY(_start)\n\nMEMORY {\n  RAM (rwx) : ORIGIN = 0x80000000, LENGTH = 128M\n}\n\nSECTIONS {\n  .text : ALIGN(4) {\n    KEEP(*(.text.init))\n    *(.text .text.*)\n  } > RAM\n\n  .rodata : ALIGN(4) {\n    *(.srodata .srodata.*)\n    *(.rodata .rodata.*)\n  } > RAM\n\n  .tdata : ALIGN(8) {\n    __tdata_start = .;\n    *(.tdata .tdata.*)\n    __tdata_end = .;\n  } > RAM\n  __tdata_load = LOADADDR(.tdata);\n\n  .tbss (NOLOAD) : ALIGN(8) {\n    __tbss_start = .;\n    *(.tbss .tbss.*)\n    *(.tcommon)\n    __tbss_end = .;\n  } > RAM\n\n  .data : ALIGN(8) {\n    __data_start = .;\n    *(.data .data.*)\n    . = ALIGN(4);\n    __global_pointer$$ = . + 0x800;\n    *(.sdata .sdata.*)\n    . = ALIGN(8);\n    __data_end = .;\n  } > RAM\n  __data_load = LOADADDR(.data);\n\n  .bss (NOLOAD) : ALIGN(8) {\n    __bss_start = .;\n    *(.sbss .sbss.*)\n    *(.bss .bss.*)\n    *(COMMON)\n    . = ALIGN(16);\n    __bss_end = .;\n  } > RAM\n\n  . = ALIGN(16);\n  __blood_heap_start = .;\n  PROVIDE(__stack_size = 64K);\n  __stack_top = ORIGIN(RAM) + LENGTH(RAM);\n  __blood_heap_end = __stack_top - __stack_size;\n\n  /DISCARD/ : {\n    *(.eh_frame .eh_frame.*)\n    *(.note.GNU-stack)\n  }\n}\n"
+
+/// Whether `ld_flags` already supplies a linker script via `-T`, `--script`, or `-Wl,-T...`.
+pub fn bare_metal_ld_flags_have_script(ld_flags: Vec<str>) -> bool {
+    for f in ld_flags {
+        if f == "-T" || f == "--script" || f.starts_with("-T") || f.starts_with("--script=") {
+            return true
+        }
+        if f.starts_with("-Wl,") {
+            let tail = f[4u64..f.len()].clone()
+            for part in tail.split(",") {
+                if part == "-T" || part == "--script" || part.starts_with("-T") || part.starts_with("--script=") {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Locate LLVM `ld.lld` for bare-metal ELF cross-linking: honors explicit `BLOOD_LD` first, then
+/// falls back to [[elf_staticlib_lld_program]] (pairing with `cc_path`, versioned `ld.lld-N`, or
+/// `PATH` / Homebrew LLVM).
+pub fn bare_metal_elf_lld_program(target: Target, cc_path: str) -> Option<str> needs { std.os.Libc } {
+    let env_ld = env_text("BLOOD_LD").trim()
+    if env_ld != "" {
+        if link_path_exists(env_ld) { return Option.Some(env_ld) }
+        if find_host_tool(env_ld, ToolKind.Plain) is .Some(found) { return Option.Some(found) }
+    }
+    elf_staticlib_lld_program(target, cc_path)
+}
+
+/// Push raw linker flags to `argv`, unwrapping `-Wl,a,b` driver syntax into direct `ld.lld` args
+/// while dropping host-OS flags that have no meaning on bare-metal ELF (`-pthread`, `-lm`, `-ldl`,
+/// `-rdynamic`, `-pie`, `-no-pie`, `-z noexecstack`).
+priv fn push_direct_ld_flags(mut argv: Vec<str>, ld_flags: Vec<str>) {
+    let flat: Vec<str> = []
+    for f in ld_flags {
+        if f.starts_with("-Wl,") {
+            let tail = f[4u64..f.len()].clone()
+            for part in tail.split(",") {
+                if part != "" { flat.push(part.clone()) }
+            }
+        } else if f != "" {
+            flat.push(f.clone())
+        }
+    }
+    let i: u64 = 0u64
+    while i < flat.len() {
+        let tok = flat[i]
+        if tok == "-pthread" || tok == "-lm" || tok == "-ldl" || tok == "-rdynamic" || tok == "-pie" || tok == "-no-pie" {
+            i += 1u64
+            continue
+        }
+        if tok == "-z" && i + 1u64 < flat.len() && flat[i + 1u64] == "noexecstack" {
+            i += 2u64
+            continue
+        }
+        if tok == "-znoexecstack" {
+            i += 1u64
+            continue
+        }
+        argv.push(tok.clone())
+        i += 1u64
+    }
+}
+
+/// Pure argument list for direct bare-metal ELF executable linking through `ld.lld`.
+pub fn link_bare_metal_elf_argv(plan: LinkPlan, inputs: LinkInputs, rsp: str, script_path: Option<str>, out: str) -> Vec<str> {
+    let argv: Vec<str> = ["--rsp-quoting=posix", "--gc-sections"]
+    if script_path is Option.Some(sp) {
+        argv.push("-T")
+        argv.push(safe_arg_path(sp))
+    }
+    if !(plan.knobs.lto is LtoMode.Off) {
+        let opt_flag = opt_level_lld_flag(plan.knobs.opt ?? OptLevel.O3)
+        argv.push("--lto${opt_flag}")
+        argv.push("-mllvm")
+        argv.push("-relocation-model=static")
+        let cpu = if plan.lto_cpu.trim() != "" && !std.text.eq_ignore_ascii_case(plan.lto_cpu.trim(), "native") {
+            plan.lto_cpu.trim()
+        } else {
+            plan.target.profile().llvm_cpu()
+        }
+        if cpu != "" {
+            argv.push("-mllvm")
+            argv.push("-mcpu=$cpu")
+        }
+        let feats = if plan.lto_features.trim() != "" {
+            plan.lto_features.trim()
+        } else {
+            plan.target.profile().llvm_features()
+        }
+        if feats != "" {
+            argv.push("-mllvm")
+            argv.push("-mattr=$feats")
+        }
+        if plan.knobs.lto is LtoMode.Thin {
+            if plan.knobs.thinlto_jobs is Option.Some(n) && n > 0u64 {
+                let capped = if n > THINLTO_MAX_JOBS { THINLTO_MAX_JOBS } else { n }
+                argv.push("--thinlto-jobs=$capped")
+            }
+            if plan.thinlto_cache_dir is Option.Some(cdir) && cdir != "" {
+                argv.push("--thinlto-cache-dir=$cdir")
+            }
+        }
+    }
+    if plan.debug_symbols {
+        argv.push("--build-id=sha1")
+    }
+    argv.push("@$rsp")
+    for dir in inputs.lib_dirs {
+        argv.push("-L$dir")
+    }
+    for lib in inputs.libs {
+        argv.push("-l$lib")
+    }
+    push_direct_ld_flags(mut argv, inputs.ld_flags)
+    argv.push("-o")
+    argv.push(safe_arg_path(out))
+    argv
+}
+
+/// Link a bare-metal ELF executable (RV32IMAC / RV32IMAFC) directly via `ld.lld` and publish it
+/// atomically onto `plan.out_path`.
+pub fn link_bare_metal_elf(plan: LinkPlan, inputs: LinkInputs, resolved_cc: str, scratch: LinkScratch, started_ns: u64) -> LinkReceipt needs { std.os.Libc } fails { std.os.Errno, LinkFault } {
+    let target = plan.target
+    if !(plan.kind is LinkKind.Executable) {
+        fail LinkFault.Cc {
+            at: "link ${plan.out_path}",
+            exit: 1u32,
+            stderr: "bare-metal target '${target.triple()}' links executables or static archives only",
+        }
+    }
+    let Option.Some(lld_prog) = bare_metal_elf_lld_program(target, resolved_cc) else {
+        fail LinkFault.Cc {
+            at: "link ${plan.out_path}",
+            exit: 1u32,
+            stderr: "bare-metal ELF target '${target.triple()}' requires LLVM ld.lld (install lld on Linux, `brew install lld` or `brew install llvm` on macOS, or set BLOOD_LD)",
+        }
+    }
+    let default_ld_path = "${scratch.rsp}.ld"
+    let script_path: Option<str> = match plan.linker_script {
+        Option.Some(user_ld) => {
+            if !link_path_exists(user_ld) {
+                fail LinkFault.Cc {
+                    at: "link ${plan.out_path}",
+                    exit: 1u32,
+                    stderr: "linker script not found: $user_ld",
+                }
+            }
+            Option.Some(user_ld.clone())
+        }
+        Option.None => {
+            if bare_metal_ld_flags_have_script(inputs.ld_flags) {
+                Option<str>.None
+            } else {
+                write_rsp_exclusive(default_ld_path, RISCV32_DEFAULT_LINKER_SCRIPT)?
+                Option.Some(default_ld_path)
+            }
+        }
+    }
+    link_stage_response(plan, inputs, scratch)?
+    let argv = link_bare_metal_elf_argv(plan, inputs, scratch.rsp, script_path, scratch.tmp)
+    let cmd = std.sys.command(lld_prog)
+    for a in argv { std.sys.arg(mut cmd, a) }
+    run_link_command(cmd, target, plan.out_path)?
+    link_publish(plan, scratch)?
+    LinkReceipt {
+        bin_path: plan.out_path.clone(),
+        objects: plan.objects.len() + inputs.native_objs.len(),
+        link_ms: (std.rt.monotonic_ns() - started_ns) / 1000000,
+    }
+}

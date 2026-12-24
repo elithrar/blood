@@ -1,7 +1,7 @@
-/// Tests for `target_profile.blood`: all 18 `TARGET_PROFILES` rows, the ten Apple arm64
+/// Tests for `target_profile.blood`: all 20 `TARGET_PROFILES` rows, the ten Apple arm64
 /// destinations' SDK/triple/floor facts, unified triple parsing (versioned and unversioned Apple
-/// spellings), `CAbi`, `ObjFormat`, `BlameSection`, `ErrnoKind`, artifact extensions, and
-/// `bind.Pack` roundtrip.
+/// spellings, plus bare-metal RISC-V), `CAbi`, `ObjFormat`, `BlameSection`, `ErrnoKind`, artifact
+/// extensions, and `bind.Pack` roundtrip.
 namespace compiler;
 
 priv fn tp_pack_roundtrip(p: TargetProfile) -> TargetProfile fails { std.Malformed, bind.TooLarge } {
@@ -14,9 +14,9 @@ priv fn tp_pack_roundtrip(p: TargetProfile) -> TargetProfile fails { std.Malform
     out
 }
 
-test "all 18 TARGET_PROFILES rows agree on lookup, triple parsing, CAbi, ObjFormat, ErrnoKind, and artifact extensions" {
-    assert TARGET_PROFILES.len == 18
-    for i in 0..18 {
+test "all 20 TARGET_PROFILES rows agree on lookup, triple parsing, CAbi, ObjFormat, ErrnoKind, and artifact extensions" {
+    assert TARGET_PROFILES.len == 20
+    for i in 0..20 {
         let p = TARGET_PROFILES[i]
         assert target_profile(p.target) == p
         assert target_from_name_or_triple(p.spelling()) == Option.Some(ParsedTarget { target: p.target, env: triple_default_env(p.os) })
@@ -25,7 +25,10 @@ test "all 18 TARGET_PROFILES rows agree on lookup, triple parsing, CAbi, ObjForm
         assert target_is_windows(p.target) == (p.os is TargetOsKind.Windows)
         assert target_is_wasm(p.target) == (p.obj_format is ObjFormat.Wasm)
         assert target_is_freestanding(p.target) == p.is_freestanding()
-        assert p.is_freestanding() == (p.target is LlvmTarget.Wasm32Unknown)
+        assert target_is_bare_metal(p.target) == p.is_bare_metal()
+        assert target_is_riscv32(p.target) == p.is_riscv32()
+        assert p.is_freestanding() == (p.target is LlvmTarget.Wasm32Unknown || p.target is LlvmTarget.Riscv32Imac || p.target is LlvmTarget.Riscv32Imafc)
+        assert p.is_bare_metal() == (p.target is LlvmTarget.Riscv32Imac || p.target is LlvmTarget.Riscv32Imafc)
         assert target_ptr_width(p.target) == p.ptr_width
         assert target_stores_le(p.target) == (p.endian is Endian.Little)
         assert target_blame_section(p.target) == p.blame_section_name()
@@ -35,8 +38,9 @@ test "all 18 TARGET_PROFILES rows agree on lookup, triple parsing, CAbi, ObjForm
         assert shard_layout(p.target).len > 0u64
         assert p.spelling().len > 0u64
         assert p.triple().len > 0u64
+        assert p.llvm_triple().len > 0u64
         assert tp_pack_roundtrip(p)? == p
-        for j in (i + 1)..18 {
+        for j in (i + 1)..20 {
             let q = TARGET_PROFILES[j]
             assert p.target != q.target
             assert p.spelling() != q.spelling()
@@ -112,6 +116,52 @@ test "all 18 TARGET_PROFILES rows agree on lookup, triple parsing, CAbi, ObjForm
     assert c_target_int_bits(LlvmTarget.Aarch64Android, CTargetIntKind.Size) == 64u64
     assert c_target_int_bits(LlvmTarget.Aarch64Android, CTargetIntKind.Nfds) == 32u64
     assert c_target_int_bits(LlvmTarget.Aarch64Android, CTargetIntKind.Off) == 64u64
+
+    // Bare-metal RISC-V 32-bit: RV32IMAC (ilp32 soft-float) and RV32IMAFC (ilp32f hard-float f32)
+    let imac = target_profile(LlvmTarget.Riscv32Imac)
+    let imafc = target_profile(LlvmTarget.Riscv32Imafc)
+    assert imac.arch == TargetArch.Riscv32 && imafc.arch == TargetArch.Riscv32
+    assert imac.os == TargetOsKind.None && imafc.os == TargetOsKind.None
+    assert imac.ptr_width == PtrWidth.B32 && imafc.ptr_width == PtrWidth.B32
+    assert imac.c_abi == CAbi.Riscv32Ilp32 && imafc.c_abi == CAbi.Riscv32Ilp32f
+    assert imac.c_narrow_int_ext == CNarrowIntExt.SignZeroExt && imac.c_bool_ext == CBoolExt.ZeroExt
+    assert imafc.c_narrow_int_ext == CNarrowIntExt.SignZeroExt && imafc.c_bool_ext == CBoolExt.ZeroExt
+    assert imac.obj_format == ObjFormat.Elf && imafc.obj_format == ObjFormat.Elf
+    assert imac.uses_comdat() && imafc.uses_comdat() && imac.endian == Endian.Little && imafc.endian == Endian.Little
+    assert imac.is_freestanding() && imac.is_bare_metal() && imac.is_riscv32() && !imac.has_hard_float_f32()
+    assert imafc.is_freestanding() && imafc.is_bare_metal() && imafc.is_riscv32() && imafc.has_hard_float_f32()
+    assert imac.os_tag() == 3u8 && imafc.os_tag() == 3u8
+    assert imac.exe_ext() == ".elf" && imafc.exe_ext() == ".elf"
+    assert imac.blame_section == BlameSection.Omitted && imafc.blame_section == BlameSection.Omitted
+    assert imac.spelling() == "riscv32imac" && imac.triple() == "riscv32imac-unknown-none-elf"
+    assert imafc.spelling() == "riscv32imafc" && imafc.triple() == "riscv32imafc-unknown-none-elf"
+    assert imac.llvm_triple() == "riscv32-unknown-none-elf" && imafc.llvm_triple() == "riscv32-unknown-none-elf"
+    assert llvm_ir_triple(LlvmTarget.Riscv32Imac, "riscv32imac-unknown-none-elf") == "riscv32-unknown-none-elf"
+    assert llvm_ir_triple(LlvmTarget.Riscv32Imafc, "riscv32imafc-unknown-none-elf") == "riscv32-unknown-none-elf"
+    assert imac.llvm_cpu() == "generic-rv32" && imafc.llvm_cpu() == "generic-rv32"
+    assert imac.llvm_features() == "+m,+a,+c" && imafc.llvm_features() == "+m,+a,+f,+c"
+    assert imac.llvm_abi() == "ilp32" && imafc.llvm_abi() == "ilp32f"
+    assert imac.clang_march() == "rv32imac" && imafc.clang_march() == "rv32imafc"
+    assert shard_layout(LlvmTarget.Riscv32Imac) == "e-m:e-p:32:32-i64:64-n32-S128"
+    assert shard_layout(LlvmTarget.Riscv32Imafc) == "e-m:e-p:32:32-i64:64-n32-S128"
+    assert c_target_int_bits(LlvmTarget.Riscv32Imac, CTargetIntKind.Long) == 32u64
+    assert c_target_int_bits(LlvmTarget.Riscv32Imac, CTargetIntKind.Size) == 32u64
+    assert c_target_int_bits(LlvmTarget.Riscv32Imafc, CTargetIntKind.Long) == 32u64
+    assert c_target_int_bits(LlvmTarget.Riscv32Imafc, CTargetIntKind.Size) == 32u64
+    assert target_module_flags_ir(LlvmTarget.Riscv32Imac, Option.None).contains("!\"target-abi\", !\"ilp32\"")
+    assert target_module_flags_ir(LlvmTarget.Riscv32Imafc, Option.None).contains("!\"target-abi\", !\"ilp32f\"")
+    assert target_module_flags_ir(LlvmTarget.X86_64Linux, Option.None) == ""
+    let merged_flags = target_module_flags_ir(LlvmTarget.Riscv32Imafc, Option.Some("!llvm.module.flags = !{!90000}\n!90000 = !{i32 2, !\"Debug Info Version\", i32 3}\n"))
+    assert merged_flags.contains("!llvm.module.flags = !{!90000, !90200}") && merged_flags.contains("!\"target-abi\", !\"ilp32f\"")
+    for ok in ["riscv32imac", "riscv32imac-unknown-none-elf", "riscv32imac-none-elf"] {
+        assert target_from_name_or_triple(ok) == Option.Some(ParsedTarget { target: LlvmTarget.Riscv32Imac, env: ParsedEnv.Elf })
+    }
+    for ok in ["riscv32imafc", "riscv32imafc-unknown-none-elf", "riscv32imafc-none-elf"] {
+        assert target_from_name_or_triple(ok) == Option.Some(ParsedTarget { target: LlvmTarget.Riscv32Imafc, env: ParsedEnv.Elf })
+    }
+    for bad in ["riscv32", "riscv32i-unknown-none-elf", "riscv32imac-unknown-linux-gnu", "riscv32imafc-apple-darwin", "riscv64-unknown-none-elf"] {
+        assert target_from_name_or_triple(bad) is Option.None
+    }
 }
 
 test "the ten Apple arm64 rows share Darwin facts and state SDK, triple and floor once" {

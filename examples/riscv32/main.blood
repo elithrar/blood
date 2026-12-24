@@ -1,0 +1,126 @@
+/// Bare-metal 32-bit RISC-V self-test for both `riscv32imac` (soft-float `ilp32`) and
+/// `riscv32imafc` (hard-float `ilp32f`).
+///
+/// Build and run under QEMU `virt`:
+///   blood build --target riscv32imac  examples/riscv32/main.blood -o /tmp/rv32-imac.elf
+///   blood build --target riscv32imafc examples/riscv32/main.blood -o /tmp/rv32-imafc.elf
+///   qemu-system-riscv32 -M virt -bios none -nographic -kernel /tmp/rv32-imafc.elf
+namespace rv32demo;
+
+extern service Virt {
+    fn write(bytes: [u8]) = "virt_write"
+}
+
+priv fn puts(msg: str) needs { Virt } {
+    Virt.write(std.bytes.of_str(msg))
+}
+
+priv fn abs_f32(x: f32) -> f32 {
+    if x < 0.0f32 { -x } else { x }
+}
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn check_heap_and_vec() -> bool {
+    let xs: Vec<i32> = []
+    for i in 1i32..17i32 {
+        xs.push(i * i)
+    }
+    let sum: i32 = 0i32
+    for v in xs {
+        sum += v
+    }
+    // sum_{i=1..16} i^2 = 16 * 17 * 33 / 6 = 1496
+    xs.len() == 16u64 && sum == 1496i32
+}
+
+priv fn check_u64_div_mod() -> bool {
+    let a: u64 = 1000000000000u64
+    let b: u64 = 97u64
+    let q = a / b
+    let r = a % b
+    let sa: i64 = -1234567890123i64
+    let sb: i64 = 100003i64
+    let sq = sa / sb
+    let sr = sa % sb
+    q * b + r == a && r == 50u64 && sq * sb + sr == sa && sr == -54199i64
+}
+
+priv fn check_f32_math() -> bool {
+    let xs: Vec<f32> = [1.5f32, 2.25f32, 3.75f32, 4.5f32]
+    let ys: Vec<f32> = [2.0f32, 4.0f32, 2.0f32, 2.0f32]
+    let dot: f32 = 0.0f32
+    for i in 0u64..xs.len() {
+        dot = dot + xs[i] * ys[i]
+    }
+    // 1.5*2 + 2.25*4 + 3.75*2 + 4.5*2 = 3 + 9 + 7.5 + 9 = 28.5
+    let root = std.f32.sqrt(dot + 7.5f32)      // sqrt(36.0) = 6.0
+    let ratio = dot / 3.0f32                   // 9.5
+    let i_conv: i64 = (dot * 2.0f32).to_i64()  // 57
+    let back: f32 = i_conv.to_f32()            // 57.0
+    abs_f32(dot - 28.5f32) < 0.0001f32
+        && abs_f32(root - 6.0f32) < 0.0001f32
+        && abs_f32(ratio - 9.5f32) < 0.0001f32
+        && i_conv == 57i64
+        && abs_f32(back - 57.0f32) < 0.0001f32
+}
+
+priv fn check_f64_math() -> bool {
+    let a: f64 = 1234.5
+    let b: f64 = 0.25
+    let prod = a * b           // 308.625
+    let quot = prod / 0.125    // 2469.0
+    let root = std.f64.sqrt(144.0) // 12.0
+    let from_f32: f64 = 3.25f32.to_f64()
+    let to_f32: f32 = from_f32.to_f32()
+    let i_val: i64 = (-42.75f64).to_i64()
+    let back: f64 = i_val.to_f64()
+    abs_f64(prod - 308.625) < 0.000001
+        && abs_f64(quot - 2469.0) < 0.000001
+        && abs_f64(root - 12.0) < 0.000001
+        && abs_f64(from_f32 - 3.25) < 0.000001
+        && abs_f32(to_f32 - 3.25f32) < 0.0001f32
+        && i_val == -42i64
+        && abs_f64(back - (-42.0)) < 0.000001
+}
+
+priv fn check_atomic_u64() -> bool {
+    let ord = std.sync.Ordering.SeqCst
+    let counter = std.sync.Atomic.new<u64>(10000000000u64)
+    let prev = counter.fetch_add(5000000000u64, ord)
+    let after = counter.load(ord)
+    let (old, swapped) = counter.compare_exchange(15000000000u64, 42000000000u64, ord, ord)
+    let final_val = counter.load(ord)
+    prev == 10000000000u64 && after == 15000000000u64 && old == 15000000000u64 && swapped && final_val == 42000000000u64
+}
+
+pub fn main() -> u8 {
+    provide { Virt } {
+        puts("blood-riscv32: starting bare-metal self-test\n")
+        if !check_heap_and_vec() {
+            puts("FAIL: heap/vec\n")
+            return 1u8
+        }
+        if !check_u64_div_mod() {
+            puts("FAIL: u64 div/mod\n")
+            return 2u8
+        }
+        if !check_f32_math() {
+            puts("FAIL: f32 math\n")
+            return 3u8
+        }
+        if !check_f64_math() {
+            puts("FAIL: f64 math\n")
+            return 4u8
+        }
+        if !check_atomic_u64() {
+            puts("FAIL: atomic u64\n")
+            return 5u8
+        }
+        let summary = "PASS: heap/vec, i64 div/mod, f32/f64 math, atomic u64 (target_os=${std.os.target_os()})\n"
+        puts(summary)
+        0u8
+    }
+}

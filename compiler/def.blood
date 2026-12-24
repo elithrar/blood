@@ -533,7 +533,7 @@ pub fn test_skip_reason_ok(reason: str) -> bool {
     reason.trim().len() > 0u64
 }
 
-/// The `TARGET_OS_WORDS` bit for a 0..3 OS tag (`0`=linux, `1`=macos, `2`=windows, `3`=wasm).
+/// The `@target` bit for an OS tag (`0`=linux/android, `1`=macos/darwin, `2`=windows, `3`=wasm/freestanding).
 pub fn target_os_bit(os_tag: u8) -> u8 {
     if os_tag < 4u8 { 1u8 << os_tag } else { 0u8 }
 }

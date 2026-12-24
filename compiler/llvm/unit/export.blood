@@ -986,7 +986,7 @@ priv fn export_framed_wrapper(
     let mask_eh: bool = spec.eh is ExportEh.MaskOnly
     let eh_mark: bool = frame_eh && !spec.firewall
     if eh_mark { entry_head.push("\n  %mnode = alloca [5 x ptr], align 8") }
-    let mask_node: bool = !spec.firewall && (spec.rt_mode is RtMode.HostExport || spec.rt_mode is RtMode.Shared) && !target_is_wasm(target)
+    let mask_node: bool = !spec.firewall && (spec.rt_mode is RtMode.HostExport || spec.rt_mode is RtMode.Shared) && !target_is_wasm(target) && !target_is_bare_metal(target)
     if mask_node { entry_head.push("\n  %uwnode = alloca [4 x ptr], align $pal") }
     if mask_eh { entry_head.push("\n  %uw_save = alloca i64, align 8") }
     entry_head.push("\n  %cs_save = alloca i64, align 8")
@@ -1209,7 +1209,7 @@ priv fn emit_export_wrapper_plan_at(m: BirModule, mut e: Emit, target: LlvmTarge
         if (eh is ExportEh.Frame) && !firewall {
             fn_frame_charge(mut t.frame_bytes, mut t.frame_align, 5u64 * pal, 8u64, "trampoline")?
         }
-        let mask_node: bool = !firewall && (ctx.rt_mode is RtMode.HostExport || ctx.rt_mode is RtMode.Shared) && !target_is_wasm(target)
+        let mask_node: bool = !firewall && (ctx.rt_mode is RtMode.HostExport || ctx.rt_mode is RtMode.Shared) && !target_is_wasm(target) && !target_is_bare_metal(target)
         if mask_node { fn_frame_charge(mut t.frame_bytes, mut t.frame_align, 4u64 * pal, pal, "trampoline")? }
         if eh is ExportEh.MaskOnly { fn_frame_charge(mut t.frame_bytes, mut t.frame_align, 8u64, 8u64, "trampoline")? }
         fn_frame_charge(mut t.frame_bytes, mut t.frame_align, 8u64, 8u64, "trampoline")?
@@ -1265,7 +1265,7 @@ priv fn emit_export_wrapper_plan_at(m: BirModule, mut e: Emit, target: LlvmTarge
     // `signal_safe` callbacks and bare runtime hooks ([[bare_runtime_export_hook]]), which
     // emit a bare wrapper, and a provably trap-free pure leaf ([[export_trap_free_leaf]]), which
     // skips the boundary because it cannot trap but still calls `@__blood_trap_guard_reset()`.
-    let track_arena: bool = (ctx.need is ExportFrameNeed.Full) || target_is_wasm(target) || (ctx.rt_mode is RtMode.Shared)
+    let track_arena: bool = (ctx.need is ExportFrameNeed.Full) || target_is_wasm(target) || target_is_bare_metal(target) || (ctx.rt_mode is RtMode.Shared)
     let trap_zero: Vec<str> = if firewall { export_trap_zero(m, mut e.memo, plan, sa, c_ret_raw, sret is ExportSret.InMemory)? } else { Vec.new() }
     // `signal_safe` stays bare in every mode (no `setjmp`, frame, arena, or TLS read); a trap inside
     // aborts the process instead of unwinding to a boundary ([[unit_export_need]] refused a body

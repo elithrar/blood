@@ -53,14 +53,18 @@ pub const WASM32_UNKNOWN: Target = Target { parsed: compiler.ParsedTarget { targ
 pub const WASM32_WASI: Target = Target { parsed: compiler.ParsedTarget { target: compiler.LlvmTarget.Wasm32Wasi, env: compiler.ParsedEnv.Wasm } }
 /// ARM64 Android, API 28+ (Bionic libc).
 pub const ANDROID_ARM64: Target = Target { parsed: compiler.ParsedTarget { target: compiler.LlvmTarget.Aarch64Android, env: compiler.ParsedEnv.Android } }
+/// Bare-metal 32-bit RISC-V (`RV32IMAC`, soft-float `ilp32` ABI; e.g. ESP32-C6/C5, RP2350 Hazard3).
+pub const RISCV32_IMAC: Target = Target { parsed: compiler.ParsedTarget { target: compiler.LlvmTarget.Riscv32Imac, env: compiler.ParsedEnv.Elf } }
+/// Bare-metal 32-bit RISC-V (`RV32IMAFC`, hardware single-precision FPU `ilp32f` ABI; e.g. ESP32-P4/S31).
+pub const RISCV32_IMAFC: Target = Target { parsed: compiler.ParsedTarget { target: compiler.LlvmTarget.Riscv32Imafc, env: compiler.ParsedEnv.Elf } }
 
-/// Canonical CLI name of the direct MCS-51 (8051/8052) firmware target.
+/// Canonical short name for the direct MCS-51 (8051) firmware backend.
 pub const MCS51_TARGET_NAME: str = "mcs51"
 
 /// Why `Target.parse` or `BuildTarget.parse` rejected its text: it names no target Blood builds for.
 @derive(std.Eq, std.Show)
 pub enum TargetInvalid {
-    /// `text` is neither a supported short name nor a triple of a supported target.
+    /// `text` is neither one of the supported short names nor a triple of a supported target.
     Unrecognized { text: str },
 }
 
@@ -115,7 +119,7 @@ pub fn Target.arch(t: Target) -> compiler.TargetArch {
     t.profile().arch
 }
 
-/// The operating system (or WebAssembly runtime) `t` compiles and links for.
+/// The operating system (or freestanding/WebAssembly runtime) `t` compiles and links for.
 @budget(max_heap_allocs: 0)
 pub fn Target.os(t: Target) -> compiler.TargetOsKind {
     t.profile().os
@@ -163,7 +167,7 @@ pub fn Target.is_windows(t: Target) -> bool {
     t.obj_format() is compiler.ObjFormat.Coff
 }
 
-/// Whether `t` emits ELF objects (Linux GNU, musl, or Android).
+/// Whether `t` emits ELF objects (Linux GNU, musl, Android, or bare-metal ELF such as RISC-V).
 @budget(max_heap_allocs: 0)
 pub fn Target.is_elf(t: Target) -> bool {
     t.obj_format() is compiler.ObjFormat.Elf
@@ -175,13 +179,31 @@ pub fn Target.is_wasm(t: Target) -> bool {
     t.obj_format() is compiler.ObjFormat.Wasm
 }
 
+/// Whether `t` is a bare-metal target with no host OS (`TargetOsKind.None`, e.g. RV32 ELF).
+@budget(max_heap_allocs: 0)
+pub fn Target.is_bare_metal(t: Target) -> bool {
+    t.profile().is_bare_metal()
+}
+
+/// Whether `t` is freestanding (no host OS libc: freestanding Wasm or bare-metal ELF).
+@budget(max_heap_allocs: 0)
+pub fn Target.is_freestanding(t: Target) -> bool {
+    t.profile().is_freestanding()
+}
+
+/// Whether `t` targets 32-bit RISC-V (`riscv32imac` or `riscv32imafc`).
+@budget(max_heap_allocs: 0)
+pub fn Target.is_riscv32(t: Target) -> bool {
+    t.profile().is_riscv32()
+}
+
 /// Whether `t` links against musl libc.
 @budget(max_heap_allocs: 0)
 pub fn Target.is_musl(t: Target) -> bool {
     t.env() is compiler.ParsedEnv.Musl
 }
 
-/// Whether `t` targets Linux (GNU or musl, excluding Android).
+/// Whether `t` targets Linux (GNU or musl, excluding Android and bare-metal ELF).
 @budget(max_heap_allocs: 0)
 pub fn Target.is_linux(t: Target) -> bool {
     t.os() is compiler.TargetOsKind.Linux
@@ -193,15 +215,11 @@ pub fn Target.is_android(t: Target) -> bool {
     t.os() is compiler.TargetOsKind.Android
 }
 
-/// The target `text` names: one of the eighteen short names (`macos-arm64`, `wasm32-wasi`,
-/// `ios-arm64`, `ios-sim-arm64`, `maccatalyst-arm64`, `tvos-sim-arm64`, `watchos-arm64`, ...),
-/// one of the three bare WebAssembly spellings (`wasm32`, `wasi`, `wasip1`), or an LLVM triple
-/// (`aarch64-apple-darwin`, `arm64-apple-tvos17.0`, `arm64-apple-ios17.0-macabi`,
-/// `x86_64-unknown-linux-musl`, `wasm32-wasip1`, `wasm32-wasip2`). A Linux triple may carry a
-/// distribution's own vendor as `clang -dumpmachine` prints it (`x86_64-redhat-linux-gnu`,
-/// `x86_64-alpine-linux-musl`). An Apple app triple may omit
-/// its version and its `-simulator` suffix names the simulator slice. Surrounding whitespace is
-/// ignored; any other spelling fails `Unrecognized`.
+/// The target `text` names: one of the LLVM short names (`macos-arm64`, `wasm32-wasi`,
+/// `riscv32imac`, `riscv32imafc`, `ios-arm64`, ...), one of the three bare WebAssembly spellings
+/// (`wasm32`, `wasi`, `wasip1`), or an LLVM triple (`aarch64-apple-darwin`,
+/// `x86_64-unknown-linux-musl`, `riscv32imac-unknown-none-elf`, `riscv32imafc-unknown-none-elf`,
+/// ...). Surrounding whitespace is ignored; any other spelling fails `Unrecognized`.
 pub fn Target.parse(text: str) -> Target fails { TargetInvalid } {
     let name: str = text.trim()
     match compiler.target_from_name_or_triple(name) {
@@ -210,23 +228,50 @@ pub fn Target.parse(text: str) -> Target fails { TargetInvalid } {
     }
 }
 
-/// Resolve an optional target spelling at plan construction: blank selects `try_host_target()`
-/// (honoring `BLOOD_NATIVE_TARGET`), and any non-blank spelling parses
-/// strictly through [[Target.parse]].
+/// Resolve an optional LLVM target spelling at plan construction: blank selects `try_host_target()`
+/// (honoring `BLOOD_NATIVE_TARGET`), and any non-blank spelling parses strictly through
+/// [[Target.parse]].
 pub fn Target.parse_or_host(text: str) -> Target fails { TargetInvalid } {
     let name: str = text.trim()
     if name == "" { return try_host_target()? }
     Target.parse(name)?
 }
 
-/// The canonical LLVM triple of `t` (`aarch64-apple-darwin`, `x86_64-unknown-linux-musl`, `wasm32-wasip1`).
+/// The canonical target triple of `t` (`aarch64-apple-darwin`, `x86_64-unknown-linux-musl`,
+/// `riscv32imac-unknown-none-elf`, ...).
 pub fn Target.triple(t: Target) -> str {
     t.parsed.triple()
+}
+
+/// The LLVM backend triple of `t` passed to `libLLVM` and `clang --target=` (for RV32,
+/// `riscv32-unknown-none-elf`, while `t.triple()` stays `riscv32imac-unknown-none-elf` or
+/// `riscv32imafc-unknown-none-elf`).
+pub fn Target.llvm_triple(t: Target) -> str {
+    t.parsed.llvm_triple()
 }
 
 /// Capabilities of an LLVM [[Target]].
 @budget(max_heap_allocs: 0)
 pub fn Target.capabilities(t: Target) -> TargetCapabilities {
+    if t.is_bare_metal() {
+        return TargetCapabilities {
+            backend: TargetBackend.Llvm,
+            exe: true,
+            dylib: false,
+            cdylib: false,
+            staticlib: true,
+            host_export: false,
+            emit_ir: true,
+            emit_header: true,
+            linker_script: true,
+            lto: true,
+            pgo: false,
+            opt: true,
+            sanitizers: false,
+            bare_metal: true,
+            host_runnable: false,
+        }
+    }
     if t.is_wasm() {
         return TargetCapabilities {
             backend: TargetBackend.Llvm,
@@ -242,7 +287,7 @@ pub fn Target.capabilities(t: Target) -> TargetCapabilities {
             pgo: false,
             opt: true,
             sanitizers: false,
-            bare_metal: t.os() is compiler.TargetOsKind.Unknown,
+            bare_metal: t.is_freestanding(),
             host_runnable: false,
         }
     }
@@ -319,7 +364,7 @@ pub fn BuildTarget.llvm(bt: BuildTarget) -> Option<Target> {
     }
 }
 
-/// Canonical target name (`aarch64-apple-darwin`, `x86_64-unknown-linux-musl`, `mcs51`, ...).
+/// Canonical target name (`aarch64-apple-darwin`, `riscv32imac-unknown-none-elf`, `mcs51`, ...).
 pub fn BuildTarget.canonical_name(bt: BuildTarget) -> str {
     match bt {
         BuildTarget.Llvm { target } => target.triple(),
@@ -327,7 +372,7 @@ pub fn BuildTarget.canonical_name(bt: BuildTarget) -> str {
     }
 }
 
-/// Short CLI target name (`macos-arm64`, `linux-x86_64`, `mcs51`, ...).
+/// Short CLI target name (`macos-arm64`, `riscv32imac`, `riscv32imafc`, `mcs51`, ...).
 pub fn BuildTarget.short_name(bt: BuildTarget) -> str {
     match bt {
         BuildTarget.Llvm { target } => target.profile().spelling(),
@@ -369,8 +414,8 @@ pub fn BuildTarget.is_cross_from(bt: BuildTarget, host: Target) -> bool {
     }
 }
 
-/// Default output filename extension for `bt` and executable builds (`.bin` for `mcs51`,
-/// `.wasm` for WebAssembly, `.exe` for Windows, `""` for hosted Unix).
+/// Default output filename extension for `bt` and executable builds (`.bin` for `mcs51`, `.elf`
+/// for bare-metal ELF, `.wasm` for WebAssembly, `.exe` for Windows, `""` for hosted Unix).
 pub fn BuildTarget.default_exe_ext(bt: BuildTarget) -> str {
     match bt {
         BuildTarget.Llvm { target } => target.profile().exe_ext(),
@@ -379,11 +424,20 @@ pub fn BuildTarget.default_exe_ext(bt: BuildTarget) -> str {
 }
 
 /// Refusal message when a user attempts `blood run` on a target that cannot execute directly on
-/// `host` (MCS-51 firmware or bare-metal targets). Returns `None` for runnable targets.
+/// `host` (bare-metal RISC-V, MCS-51 firmware, Wasm, Apple app slices, Android). Returns `None`
+/// for runnable targets (including same-host native targets).
 pub fn build_target_run_refusal(bt: BuildTarget) -> Option<str> {
     match bt {
         BuildTarget.Mcs51 => .Some("target '${bt.canonical_name()}' is a bare-metal firmware target and cannot run directly on this host; build with `blood build --target ${bt.short_name()}` and run in an 8051 simulator or flash to hardware"),
-        BuildTarget.Llvm { .. } => .None,
+        BuildTarget.Llvm { target } => {
+            if target.is_riscv32() {
+                .Some("target '${bt.canonical_name()}' is a bare-metal RISC-V target and cannot run directly on this host; build with `blood build --target ${bt.short_name()}` and run in qemu-system-riscv32 or flash to hardware")
+            } else if target.is_bare_metal() {
+                .Some("target '${bt.canonical_name()}' is a bare-metal target and cannot run directly on this host; use `blood build --target ${bt.short_name()}`")
+            } else {
+                .None
+            }
+        }
     }
 }
 
@@ -408,5 +462,5 @@ pub fn all_supported_target_names() -> Vec<str> {
 /// Diagnostic text for an unrecognized `--target` spelling, naming the rejected value and
 /// every supported short target name across all backends.
 pub fn unrecognized_target_message(text: str) -> str {
-    "unrecognized target '$text'\nsupported: ${std.text.join(all_supported_target_names(), ", ")} (or an LLVM triple such as x86_64-unknown-linux-musl)"
+    "unrecognized target '$text'\nsupported: ${std.text.join(all_supported_target_names(), ", ")} (or a target triple such as x86_64-unknown-linux-musl or riscv32imac-unknown-none-elf)"
 }

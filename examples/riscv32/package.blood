@@ -1,0 +1,8 @@
+Package {
+    name: "rv32demo"
+    entry: "rv32demo.main"
+    ffi: Ffi {
+        symbols: ["virt_*"]
+        common: Link { c_sources: ["bsp_virt.c"] }
+    }
+}

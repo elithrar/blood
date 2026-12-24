@@ -265,7 +265,7 @@ priv fn write_mutex_unwind(mut out: str, link: str, target: LlvmTarget) {
             out.push(DECL_FUTEX_WAKE_BY_ADDRESS_ALL_LINE)
             out.push("\ndefine internal void @__blood_futex_wake_all(i64 %a) cold noinline #0 {\nentry:\n  %p = inttoptr i64 %a to ptr\n  call void @WakeByAddressAll(ptr %p)\n  ret void\n}\n\n")
         }
-        LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32Wasi => {
+        LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32Wasi | LlvmTarget.Riscv32Imac | LlvmTarget.Riscv32Imafc => {
             out.push("define internal void @__blood_futex_wake_all(i64 %a) cold noinline #0 {\nentry:\n  ret void\n}\n\n")
         }
         LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android => push_futex_syscall_wake_all(mut out, "98")
@@ -298,8 +298,8 @@ priv fn write_mutex_unwind(mut out: str, link: str, target: LlvmTarget) {
 /// matches, it stamps this thread's `@__blood_tls_tid` (`monotonic`) into
 /// `entry + std.hot.HOT_SLOT_OWNER_OFF` (matching `std.rt.hot_slot_mark_taken` so shared handles
 /// can be recovered with `try_box_put` / `box_put`) and then publishes `expected_word -> taken_word`
-/// with `cmpxchg release monotonic` (or a `release` store on single-threaded Wasm so
-/// `wasm32-wasip1` library IR stays free of `cmpxchg`). Correctness relies on this thread holding
+/// with `cmpxchg release monotonic` (or a `release` store on single-threaded Wasm/freestanding so
+/// 32-bit freestanding IR stays free of 64-bit `cmpxchg`). Correctness relies on this thread holding
 /// the exclusive `BUSY` lease: the `release` `cmpxchg` orders `owner_tid` before `taken_word` and
 /// leaves the tag word unchanged if a race occurred after the initial load, though `owner_tid`
 /// has already been written before the `cmpxchg` executes.
@@ -312,7 +312,7 @@ priv fn write_hot_unwind(mut out: str, link: str, target: LlvmTarget) {
     let w_taken = std.hot.HOT_LEASE_NODE_TAKEN / 8u64
     let w_depth = std.hot.HOT_LEASE_NODE_DEPTH / 8u64
     let owner_off = std.hot.HOT_SLOT_OWNER_OFF
-    let publish = if target_is_wasm(target) {
+    let publish = if target_is_wasm(target) || target_is_bare_metal(target) {
         "store atomic i64 %tak, ptr %ep release, align 8"
     } else {
         "%cx = cmpxchg ptr %ep, i64 %exp, i64 %tak release monotonic, align 8"

@@ -501,10 +501,11 @@ pub fn cdylib_emit_header_with(prog: blood.query.ClosedBundle, header_path: str,
         fail EmitFault.BodyGap { item: rt_prefix.clone(), reason: "invalid --rt-prefix `$rt_prefix`" }
     }
     let is_wasm = compiler.target_is_wasm(target)
-    let rt_hooks: Vec<str> = if is_wasm { [] } else { blood.drive_core.cdylib_host_hooks_for(rt_prefix) }
+    let is_freestanding = is_wasm || compiler.target_is_freestanding(target)
+    let rt_hooks: Vec<str> = if is_freestanding { [] } else { blood.drive_core.cdylib_host_hooks_for(rt_prefix) }
     let is_p32 = compiler.c_abi_ptr(compiler.c_abi(target)) is compiler.PtrWidth.B32
-    let HdrCollected { st, exports, seen_names } = hdr_collect_exports(prog, param_names, root_lins, rt_hooks, is_wasm)?
-    let rendered = hdr_render_decls(prog, target, is_p32, is_wasm, rt_hooks, move st, move exports)?
+    let HdrCollected { st, exports, seen_names } = hdr_collect_exports(prog, param_names, root_lins, rt_hooks, is_freestanding)?
+    let rendered = hdr_render_decls(prog, target, is_p32, is_freestanding, rt_hooks, move st, move exports)?
     let defines = hdr_render_consts(consts, mut seen_names, rendered.decls)?
     hdr_wrap_guarded(header_path, defines, rendered.decls, rendered.needs_arm_neon, rt_prefix)
 }

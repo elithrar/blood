@@ -785,7 +785,7 @@ pub fn c_capture(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut me
 /// `@__blood_ctx_restore_head`: a native `--cdylib`, `--export-rt` or `--dylib` build, whose trap
 /// `_longjmp`s past the call's own restore. A program or resident image exits on a trap instead.
 pub fn cbctx_chain(c: FnCtx) -> bool {
-    (c.rt_mode is RtMode.Library || c.rt_mode is RtMode.HostExport || c.rt_mode is RtMode.Shared) && !target_is_wasm(c.target)
+    (c.rt_mode is RtMode.Library || c.rt_mode is RtMode.HostExport || c.rt_mode is RtMode.Shared) && !target_is_wasm(c.target) && !target_is_bare_metal(c.target)
 }
 
 /// The checks [[foreign_tags_ir]] writes for memory C filled: each branches to `bad` on a tag (or a

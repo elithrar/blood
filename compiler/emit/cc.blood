@@ -69,7 +69,12 @@ priv fn cc_pre_target_flags_resolved(purpose: blood.drive_core.EmitPurpose, targ
             out.push("-fms-runtime-lib=dll")
             out.push("-ffile-compilation-dir=.")
             out.push("-fdebug-compilation-dir=.")
-        } else if pt.is_elf() {
+        } else if pt.is_riscv32() {
+            out.push("-march=${pt.profile().clang_march()}")
+            out.push("-mabi=${pt.profile().llvm_abi()}")
+            out.push("-ffunction-sections")
+            out.push("-fdata-sections")
+        } else if pt.is_elf() && !pt.is_bare_metal() {
             out.push("-fPIC")
         }
     }
@@ -534,6 +539,7 @@ pub fn link_plan_for(plan: blood.drive_core.LinkPlan, cc: CcIdentity, objs_dir: 
         lto_features,
         knobs,
         rt_prefix: plan.rt_prefix.clone(),
+        linker_script: plan.linker_script.clone(),
     }
 }
 

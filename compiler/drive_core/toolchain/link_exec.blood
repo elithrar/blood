@@ -751,6 +751,9 @@ pub fn link_purge_thinlto_cache_on_overflow(cache_dir: str, stderr: str) needs {
 
 priv fn link_objects_staged(plan: LinkPlan, inputs: LinkInputs, raw_cc: str, resolved_cc: str, scratch: LinkScratch, started_ns: u64) -> LinkReceipt needs { std.os.Libc } fails { std.os.Errno, LinkFault } {
     if link_is_archive(plan.kind) { return link_static_archive(plan, inputs, resolved_cc, scratch, started_ns)? }
+    if plan.target.is_bare_metal() && plan.target.is_elf() {
+        return link_bare_metal_elf(plan, inputs, resolved_cc, scratch, started_ns)?
+    }
     let target = plan.target
     let fmt = target.obj_format()
     let wasm = fmt is compiler.ObjFormat.Wasm

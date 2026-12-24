@@ -1332,6 +1332,7 @@ priv fn sample_argv_for_flag(verb: str, flag: str) -> Vec<str> {
         if flag == "--emit-header" { return ["build", "app.main", "-o", "out", "--cdylib", "--emit-header", "a.h"] }
         if flag == "--rt-prefix" { return ["build", "app.main", "-o", "out", "--cdylib", "--rt-prefix", "app"] }
         if flag == "--state-type" { return ["build", "app.main", "-o", "out", "--state-type", "app.S"] }
+        if flag == "--linker-script" { return ["build", "app.main", "-o", "out", "--target", "riscv32imac", "--linker-script", "board.ld"] }
         if flag == "--target" { return ["build", "app.main", "-o", "out", "--target", "x86_64-unknown-linux-gnu"] }
         return ["build", "app.main", "-o", "out", flag.clone()]
     }
@@ -3297,3 +3298,61 @@ test "cli_parse: perf_flag_takes_value matches GLOBAL_FLAGS and VERB_SPECS" {
         assert !blood.diag.perf_flag_takes_value(spec.verb, "--nonexistent")
     }
 }
+
+test "cli_parse: --linker-script and bare-metal build/run rules follow BuildTarget capabilities" {
+    assert blood.diag.perf_flag_takes_value("build", "--linker-script")
+    assert !blood.diag.perf_flag_takes_value("test", "--linker-script")
+
+    // Bare-metal RV32 targets accept --linker-script (both forms) and --emit staticlib --emit-header.
+    match pa(["build", "--target", "riscv32imac", "--linker-script", "board.ld", "app.main"])?.cmd {
+        Command.Build { target, linker_script, kind, .. } => {
+            assert target == "riscv32imac"
+            assert linker_script == Option.Some("board.ld")
+            assert kind is blood.drive_core.LinkKind.Executable
+        }
+        _ => assert false
+    }
+    match pa(["build", "--target=riscv32imafc", "--linker-script=esp32c6.ld", "app.main"])?.cmd {
+        Command.Build { target, linker_script, .. } => {
+            assert target == "riscv32imafc"
+            assert linker_script == Option.Some("esp32c6.ld")
+        }
+        _ => assert false
+    }
+    match pa(["build", "--target", "riscv32imafc", "--emit", "staticlib", "--emit-header", "mylib.h", "mylib"])?.cmd {
+        Command.Build { target, kind, emit_header, .. } => {
+            assert target == "riscv32imafc"
+            assert kind is blood.drive_core.LinkKind.StaticLib
+            assert emit_header == Option.Some("mylib.h")
+        }
+        _ => assert false
+    }
+
+    // Non-bare-metal targets (host, wasm32, mcs51) refuse --linker-script at parse time.
+    let bad_ld: Vec<Vec<str>> = [
+        ["build", "--linker-script", "board.ld", "app.main"],
+        ["build", "--target", "linux-x64", "--linker-script", "board.ld", "app.main"],
+        ["build", "--target", "wasm32-unknown", "--linker-script", "board.ld", "app.main"],
+        ["build", "--target", "mcs51", "--linker-script", "board.ld", "app.main"],
+        ["build", "--target", "riscv32imac", "--emit", "staticlib", "--linker-script", "board.ld", "app"],
+    ]
+    for bad_argv in bad_ld {
+        let refused: bool = try { let _ = pa(bad_argv)?; false } catch { e => render_cli_error(e).contains("--linker-script") }
+        assert refused
+    }
+
+    // Bare-metal targets refuse host-only --pgo and sanitizers.
+    let bad_host: Vec<Vec<str>> = [
+        ["build", "--target", "riscv32imac", "--pgo", "gen", "app.main"],
+        ["build", "--target", "riscv32imafc", "--asan", "app.main"],
+        ["build", "--target", "riscv32imac", "--ubsan", "app.main"],
+    ]
+    for bad_argv in bad_host {
+        let refused: bool = try { let _ = pa(bad_argv)?; false } catch { _ => true }
+        assert refused
+    }
+
+    // Help output advertises --linker-script on blood build.
+    assert verb_help("build").contains("--linker-script")
+}
+

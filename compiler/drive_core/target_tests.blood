@@ -1,6 +1,7 @@
 /// Tests for `target.blood`: projection parity with `compiler/codegen/target_profile.blood` across
-/// all eighteen `TARGET_PROFILES` rows and both Linux musl environments, short-name/triple/Pack
-/// round-trips, negative parsing refusals, and platform-specific manifest native inputs.
+/// all twenty `TARGET_PROFILES` rows and both Linux musl environments, short-name/triple/Pack
+/// round-trips, negative parsing refusals, unified `BuildTarget`/`TargetCapabilities` dispatch
+/// (LLVM + `mcs51`), and platform-specific manifest native inputs.
 namespace blood.drive_core;
 
 priv struct TargetSpecCase {
@@ -34,6 +35,8 @@ priv fn target_test_cases() -> Vec<TargetSpecCase> {
         TargetSpecCase { target: WATCHOS_ARM64, llvm_target: compiler.LlvmTarget.Aarch64Watchos, arch: compiler.TargetArch.Aarch64, os: compiler.TargetOsKind.WatchOs, obj_format: compiler.ObjFormat.MachO, env: compiler.ParsedEnv.Darwin, short: "watchos-arm64", triple: "arm64-apple-watchos26.0" },
         TargetSpecCase { target: WATCHOS_SIM_ARM64, llvm_target: compiler.LlvmTarget.Aarch64WatchosSimulator, arch: compiler.TargetArch.Aarch64, os: compiler.TargetOsKind.WatchOsSimulator, obj_format: compiler.ObjFormat.MachO, env: compiler.ParsedEnv.Darwin, short: "watchos-sim-arm64", triple: "arm64-apple-watchos10.0-simulator" },
         TargetSpecCase { target: ANDROID_ARM64, llvm_target: compiler.LlvmTarget.Aarch64Android, arch: compiler.TargetArch.Aarch64, os: compiler.TargetOsKind.Android, obj_format: compiler.ObjFormat.Elf, env: compiler.ParsedEnv.Android, short: "android-arm64", triple: "aarch64-unknown-linux-android28" },
+        TargetSpecCase { target: RISCV32_IMAC, llvm_target: compiler.LlvmTarget.Riscv32Imac, arch: compiler.TargetArch.Riscv32, os: compiler.TargetOsKind.None, obj_format: compiler.ObjFormat.Elf, env: compiler.ParsedEnv.Elf, short: "riscv32imac", triple: "riscv32imac-unknown-none-elf" },
+        TargetSpecCase { target: RISCV32_IMAFC, llvm_target: compiler.LlvmTarget.Riscv32Imafc, arch: compiler.TargetArch.Riscv32, os: compiler.TargetOsKind.None, obj_format: compiler.ObjFormat.Elf, env: compiler.ParsedEnv.Elf, short: "riscv32imafc", triple: "riscv32imafc-unknown-none-elf" },
     ]
 }
 
@@ -387,7 +390,7 @@ test "invalid names, bare architectures and unsupported combinations fail Target
     }
 }
 
-test "all twenty canonical targets differ in equality, ordering, hash, Show, triple and Pack bytes" {
+test "all twenty-two canonical targets differ in equality, ordering, hash, Show, triple and Pack bytes" {
     let a: Target = Target.parse("macos-arm64")?
     let b: Target = Target.parse("aarch64-apple-darwin")?
     assert a == b
@@ -399,7 +402,7 @@ test "all twenty canonical targets differ in equality, ordering, hash, Show, tri
     assert !(MACOS_ARM64 == MACOS_X64)
 
     let all = target_test_all_canonical()
-    assert all.len() == 20
+    assert all.len() == 22
     for i in 0..all.len() {
         let ti = all[i]
         assert Target.parse(ti.triple())? == ti
@@ -421,6 +424,8 @@ test "all twenty canonical targets differ in equality, ordering, hash, Show, tri
     assert target_test_same(target_test_packed(WASM32_WASI), target_test_packed(Target.parse("wasm32-wasip2")?))
     assert target_test_same(target_test_packed(LINUX_X64_MUSL), target_test_packed(Target.parse("x86_64-linux-musl")?))
     assert target_test_same(target_test_packed(LINUX_ARM64_MUSL), target_test_packed(Target.parse("arm64-unknown-linux-musl")?))
+    assert target_test_same(target_test_packed(RISCV32_IMAC), target_test_packed(Target.parse("riscv32imac-none-elf")?))
+    assert target_test_same(target_test_packed(RISCV32_IMAFC), target_test_packed(Target.parse("riscv32imafc-none-elf")?))
     assert target_test_unpacked(target_test_packed(MACCATALYST_ARM64))? == MACCATALYST_ARM64
 }
 
@@ -463,6 +468,11 @@ test "parse rejects out-of-order, duplicate, overlong, and malformed-version tri
         "aarch64-linux-android99999999999999",
         "aarch64-linux-androidabc",
         "x86_64-linux-android28",
+        "riscv32imac-unknown-linux-gnu",
+        "riscv32imafc-apple-darwin",
+        "riscv32imac-pc-none-elf",
+        "riscv32i-unknown-none-elf",
+        "riscv64-unknown-none-elf",
     ]
     for text in bad {
         assert !target_test_parses(text)
@@ -498,11 +508,11 @@ test "refuses x86_64 and wasm32 Apple app device, simulator and Catalyst triples
     }
 }
 
-test "cartesian arch-vendor-os-env matrix accepts only aliases of the twenty canonical targets" {
-    let arches: [str; 3] = ["aarch64", "x86_64", "wasm32"]
+test "cartesian arch-vendor-os-env matrix accepts only aliases of the twenty-two canonical targets" {
+    let arches: [str; 5] = ["aarch64", "x86_64", "wasm32", "riscv32imac", "riscv32imafc"]
     let vendors: [str; 3] = ["apple", "pc", "unknown"]
-    let oses: [str; 9] = ["darwin", "linux", "windows", "wasi", "unknown", "ios", "tvos", "xros", "watchos"]
-    let envs: [str; 10] = ["", "gnu", "musl", "msvc", "darwin", "wasm", "simulator", "macabi", "android", "android28"]
+    let oses: [str; 10] = ["darwin", "linux", "windows", "wasi", "unknown", "none", "ios", "tvos", "xros", "watchos"]
+    let envs: [str; 11] = ["", "gnu", "musl", "msvc", "darwin", "wasm", "elf", "simulator", "macabi", "android", "android28"]
     let canonical = target_test_all_canonical()
     let accepted: u64 = 0
     let rejected: u64 = 0
@@ -547,7 +557,7 @@ test "pkg_native_link selects platform-specific manifest sections across targets
             let spec = pkg_native_link(mut d, "repo", "main.blood", win_target)?
             assert spec.libs == ["cbase", "ws2_32"] && spec.frameworks.len() == 0
         }
-        for common_only in ["wasm32-unknown", "wasm32-wasi", "wasm32-unknown-unknown", "wasm32-wasip1", "ios-arm64", "ios-sim-arm64", "maccatalyst-arm64", "tvos-arm64", "visionos-arm64", "watchos-arm64", "android-arm64", "aarch64-unknown-linux-android28"] {
+        for common_only in ["wasm32-unknown", "wasm32-wasi", "wasm32-unknown-unknown", "wasm32-wasip1", "ios-arm64", "ios-sim-arm64", "maccatalyst-arm64", "tvos-arm64", "visionos-arm64", "watchos-arm64", "android-arm64", "aarch64-unknown-linux-android28", "riscv32imac", "riscv32imafc", "riscv32imac-unknown-none-elf", "riscv32imafc-unknown-none-elf"] {
             let spec = pkg_native_link(mut d, "repo", "main.blood", common_only)?
             assert spec.libs == ["cbase"] && spec.frameworks.len() == 0
         }
@@ -579,6 +589,8 @@ test "supported_target_names and unrecognized_target_message match TARGET_PROFIL
         assert Target.parse(sp)?.triple() == p.triple()
     }
     assert msg.contains("x86_64-unknown-linux-musl")
+    assert msg.contains("riscv32imac")
+    assert msg.contains("riscv32imafc")
     assert msg.contains("mcs51")
 }
 
@@ -594,8 +606,30 @@ test "unified BuildTarget API dispatches LLVM and DirectMcs51 targets with consi
     let mcs_caps = mcs.capabilities()
     assert mcs_caps.exe && !mcs_caps.staticlib && !mcs_caps.cdylib && !mcs_caps.dylib && !mcs_caps.host_export
     assert !mcs_caps.emit_ir && !mcs_caps.linker_script && !mcs_caps.pgo && !mcs_caps.sanitizers && !mcs_caps.host_runnable
-    assert mcs_caps.bare_metal
     assert BuildTarget.parse("  mcs51 ")? == mcs
+
+    // Bare-metal RISC-V targets (both soft-float imac and hard-float imafc)
+    for (spell, want_target, want_short, want_triple) in [
+        ("riscv32imac", RISCV32_IMAC, "riscv32imac", "riscv32imac-unknown-none-elf"),
+        ("riscv32imac-unknown-none-elf", RISCV32_IMAC, "riscv32imac", "riscv32imac-unknown-none-elf"),
+        ("riscv32imac-none-elf", RISCV32_IMAC, "riscv32imac", "riscv32imac-unknown-none-elf"),
+        ("riscv32imafc", RISCV32_IMAFC, "riscv32imafc", "riscv32imafc-unknown-none-elf"),
+        ("riscv32imafc-unknown-none-elf", RISCV32_IMAFC, "riscv32imafc", "riscv32imafc-unknown-none-elf"),
+        ("riscv32imafc-none-elf", RISCV32_IMAFC, "riscv32imafc", "riscv32imafc-unknown-none-elf"),
+    ] {
+        let bt = BuildTarget.parse(spell)?
+        assert bt.backend() is TargetBackend.Llvm
+        assert bt.llvm() == Option.Some(want_target)
+        assert bt.short_name() == want_short
+        assert bt.canonical_name() == want_triple
+        assert bt.default_exe_ext() == ".elf"
+        assert bt.is_cross_from(LINUX_X64) && bt.is_cross_from(MACOS_ARM64)
+        let caps = bt.capabilities()
+        assert caps.exe && caps.staticlib && !caps.cdylib && !caps.dylib && !caps.host_export
+        assert caps.emit_ir && caps.linker_script && !caps.pgo && !caps.sanitizers && !caps.host_runnable
+        let run_refusal = build_target_run_refusal(bt)
+        assert run_refusal is Option.Some(msg) && msg.contains("blood build --target") && msg.contains("qemu-system-riscv32")
+    }
 
     // Host target capabilities and parse_or_host
     let host_bt = BuildTarget.parse_or_host("")?
@@ -607,10 +641,9 @@ test "unified BuildTarget API dispatches LLVM and DirectMcs51 targets with consi
     let host_caps = lin_bt.capabilities()
     assert host_caps.exe && host_caps.staticlib && host_caps.cdylib && host_caps.dylib && host_caps.host_export
     assert host_caps.emit_ir && !host_caps.linker_script && host_caps.pgo && host_caps.sanitizers && host_caps.host_runnable
-    assert !host_caps.bare_metal
     assert build_target_run_refusal(lin_bt) is Option.None
 
-    // MCS-51 blood run refusal guides user to build + simulator
+    // MCS-51 blood run refusal guides user to build + emulator
     let mcs_run = build_target_run_refusal(mcs)
     assert mcs_run is Option.Some(msg) && msg.contains("blood build --target mcs51")
 }

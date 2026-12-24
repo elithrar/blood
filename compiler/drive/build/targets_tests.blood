@@ -755,24 +755,33 @@ test "K2 build targets admit wasm, Apple app, library, header, IR and state flag
         .Build { entry: "app.main", out: "app", kind: .HostExport },
         .Build { entry: "app", out: "app", kind: .CDylib, state_type: .Some("app.State"), emit_header: .Some("app.h") },
         .Build { entry: "app.main", out: "app", emit_ir: true, target: "x86_64-pc-windows-msvc" },
+        .Build { entry: "app.main", out: "app.elf", target: "riscv32imac" },
+        .Build { entry: "app.main", out: "app.elf", target: "riscv32imafc", linker_script: .Some("board.ld") },
+        .Build { entry: "app", out: "libapp.a", target: "riscv32imac", kind: .StaticLib, emit_header: .Some("app.h") },
+        .Build { entry: "app", out: "libapp.a", target: "riscv32imafc", kind: .StaticLib },
     ]
     for cmd in admitted { assert query_v2_validate(tgt_inv("k2-targets-db", cmd.clone())) is QueryAdmission.Admitted }
     let header_rule = qv2_link_refusal(.Executable, "", Option.Some("app.h"))
     assert header_rule is Option.Some(why) && why == "--emit-header requires --cdylib or --staticlib"
     let app_rule = qv2_link_refusal(.Executable, "aarch64-apple-ios", Option.None)
     assert app_rule is Option.Some(why) && why == "Apple app targets build static archives only: pass --staticlib"
-    for ok in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "linux-x64", "linux-arm64"] {
+    for ok in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "linux-x64", "linux-arm64", "riscv32imac", "riscv32imafc", "riscv32imac-unknown-none-elf", "riscv32imafc-unknown-none-elf"] {
         assert qv2_link_refusal(.StaticLib, ok, Option.None) is Option.None
     }
     let win_rule = qv2_link_refusal(.StaticLib, "windows-x64", Option.None)
-    assert win_rule is Option.Some(why) && why == "--staticlib is supported for arm64 Apple and Linux ELF targets only; 'windows-x64' is not supported"
+    assert win_rule is Option.Some(why) && why == "--staticlib is supported for arm64 Apple, Linux ELF, and bare-metal ELF targets only; 'windows-x64' is not supported"
     assert qv2_link_refusal(.StaticLib, "wasm32-unknown-unknown", Option.None) is Option.Some(_)
     assert qv2_link_refusal(.StaticLib, "macos-x64", Option.None) is Option.Some(_)
     assert qv2_link_refusal(.CDylib, "x86_64-unknown-linux-gnu", Option.Some("app.h")) is Option.None
     assert qv2_link_refusal(.CDylib, "android-arm64", Option.None) is Option.None
     assert qv2_link_refusal(.StaticLib, "android-arm64", Option.None) is Option.Some(_)
+    assert qv2_link_refusal(.CDylib, "riscv32imac", Option.None) is Option.Some(_)
+    assert qv2_link_refusal(.Dylib, "riscv32imafc", Option.None) is Option.Some(_)
+    assert qv2_link_refusal(.HostExport, "riscv32imac", Option.None) is Option.Some(_)
+    assert qv2_link_refusal(.Executable, "riscv32imac", Option.None) is Option.None
+    assert qv2_link_refusal(.StaticLib, "riscv32imafc", Option.Some("app.h")) is Option.None
     let bad_rule = qv2_link_refusal(.StaticLib, "linux-armv7", Option.None)
-    assert bad_rule is Option.Some(why) && why.contains("unrecognized target 'linux-armv7'") && why.contains("\nsupported: ") && why.contains("linux-x64") && why.contains("android-arm64")
+    assert bad_rule is Option.Some(why) && why.contains("unrecognized target 'linux-armv7'") && why.contains("\nsupported: ") && why.contains("linux-x64") && why.contains("android-arm64") && why.contains("riscv32imac") && why.contains("riscv32imafc") && why.contains("mcs51")
 }
 
 test "K2 wasm uses reached manifest directories before LLVM emission" {

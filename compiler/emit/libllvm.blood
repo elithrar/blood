@@ -742,23 +742,32 @@ priv fn Llvm.compile_unit(l: Llvm, u: EmittedUnit, o: ObjOptions, tm: u64, trace
 /// belongs to exactly one thread: each `PoolTasks` worker makes one per level for its batch
 /// ([[libllvm_compile_units_tiered]]).
 priv fn Llvm.make_machine(l: Llvm, o: ObjOptions) -> u64 needs { LlvmC } fails { LlvmFault } {
+    let pt_opt = cc_parsed_target(o.triple)
+    let llvm_triple = match pt_opt {
+        Option.Some(pt) => pt.llvm_triple()
+        Option.None => o.triple.clone()
+    }
     let msg: u64 = 0u64
     let t: u64 = 0u64
-    if LlvmC.target(l.target, o.triple, mut t, mut msg) != 0 { fail LlvmFault { msg: "${o.triple}: ${l.take(msg, l.msg_free)}" } }
+    if LlvmC.target(l.target, llvm_triple, mut t, mut msg) != 0 { fail LlvmFault { msg: "${llvm_triple}: ${l.take(msg, l.msg_free)}" } }
     let _ = l.take(msg, l.msg_free)
     let opts = LlvmC.h0(l.opts_new)
     LlvmC.vs(l.opts_cpu, opts, o.cpu)
     // A target feature clang was given as a flag (`-msimd128`) and LLVM names (`+simd128`).
     if o.features != "" { LlvmC.vs(l.opts_features, opts, o.features) }
     LlvmC.vi(l.opts_level, opts, libllvm_codegen_level(o.level))
-    // PIC (2) everywhere but WebAssembly: a wasm module's addresses are relative already, so the
-    // default/static mode (0) is the one that emits no GOT and no relocation records for it.
-    let is_wasm = cc_parsed_target(o.triple) is Option.Some(pt) && pt.is_wasm()
-    LlvmC.vi(l.opts_reloc, opts, if is_wasm { 0 } else { 2 })
+    // PIC (2) on hosted targets; static (1) on bare-metal ELF so no GOT/PLT relocations appear,
+    // and default/static (0) on WebAssembly.
+    let reloc: i32 = match pt_opt {
+        Option.Some(pt) if pt.is_bare_metal() => 1
+        Option.Some(pt) if pt.is_wasm() => 0
+        _ => 2
+    }
+    LlvmC.vi(l.opts_reloc, opts, reloc)
     LlvmC.vi(l.opts_model, opts, 3)
-    let tm = LlvmC.machine(l.machine, t, o.triple, opts)
+    let tm = LlvmC.machine(l.machine, t, llvm_triple, opts)
     LlvmC.v1(l.opts_free, opts)
-    if tm == 0u64 { fail LlvmFault { msg: "${o.triple}: LLVM made no target machine" } }
+    if tm == 0u64 { fail LlvmFault { msg: "${llvm_triple}: LLVM made no target machine" } }
     tm
 }
 
@@ -771,7 +780,11 @@ priv fn Llvm.prepare_module_with(l: Llvm, m: u64, o: ObjOptions, tm: u64) -> () 
     let msg: u64 = 0u64
     if o.verify && LlvmC.verify(l.verify, m, 2, mut msg) != 0 { fail LlvmFault { msg: l.take(msg, l.msg_free) } }
     let _ = l.take(msg, l.msg_free)
-    LlvmC.vs(l.set_triple, m, o.triple)
+    let llvm_triple = match cc_parsed_target(o.triple) {
+        Option.Some(pt) => pt.llvm_triple()
+        Option.None => o.triple.clone()
+    }
+    LlvmC.vs(l.set_triple, m, llvm_triple)
     let pbo = LlvmC.h0(l.pbo_new)
     // `default<O2/O3>` forces SLP and loop vectorization on regardless (LLVM's
     // `setupOptionsForPipelineAlias`) but keeps the interleaving and unrolling set here.

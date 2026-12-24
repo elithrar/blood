@@ -477,7 +477,7 @@ priv const STACK_PROBE_NATIVE_ATTRS: str = " \"probe-stack\"=\"inline-asm\"${STA
 ///   SP rounding on non-entry `alloca`s under `inline-asm` probing. Upstream non-Windows AArch64
 ///   inline probing requires LLVM 18+.
 pub fn unit_stack_probe_attrs(target: LlvmTarget) -> str {
-    if target_is_wasm(target) { "" }
+    if target_is_wasm(target) || target_is_bare_metal(target) { "" }
     else if target_is_windows(target) { STACK_PROBE_WIN_ATTRS }
     else { STACK_PROBE_NATIVE_ATTRS }
 }
@@ -768,6 +768,7 @@ pub enum UnitRtKind { NamedType, RuntimeFn, ExternalGlobal }
 /// ELF `.so` with initial-exec TLS needs static TLS space the loader may not have left. Windows
 /// and Wasm stay plain `thread_local` (COFF has no initial-exec model, Wasm is single-threaded).
 pub fn rt_tls_model(mode: RtMode, target: LlvmTarget) -> str {
+    if target_is_bare_metal(target) { return "thread_local(localexec)" }
     if target_is_windows(target) || target_is_wasm(target) { return "thread_local" }
     match mode {
         RtMode.Program | RtMode.HostExport => "thread_local(initialexec)"

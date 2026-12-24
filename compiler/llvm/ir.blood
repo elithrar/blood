@@ -637,7 +637,32 @@ pub fn shard_layout(target: LlvmTarget) -> str {
         LlvmTarget.X86_64Windows => "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
         LlvmTarget.Aarch64Windows => "e-m:w-p270:32:32-p271:32:32-p272:64:64-p:64:64-i32:32-i64:64-i128:128-n32:64-S128-Fn32",
         LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32Wasi => "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20",
+        LlvmTarget.Riscv32Imac | LlvmTarget.Riscv32Imafc => "e-m:e-p:32:32-i64:64-n32-S128",
         _ => "",
+    }
+}
+
+/// Target-specific `!llvm.module.flags` metadata merged with any existing `existing_flags`
+/// (such as DWARF debug info version flags). On RV32 ELF, emits the `target-abi` flag (`ilp32`
+/// or `ilp32f`) using metadata node `!90200` (outside DWARF and ObjC `!90100..90104` ranges).
+pub fn target_module_flags_ir(target: LlvmTarget, existing_flags: Option<str>) -> str {
+    if !target_is_riscv32(target) {
+        return match existing_flags {
+            Option.Some(ef) => ef.clone()
+            Option.None => ""
+        }
+    }
+    let abi = target_profile(target).llvm_abi()
+    let def_line = "!90200 = !{i32 1, !\"target-abi\", !\"$abi\"}\n"
+    match existing_flags {
+        Option.Some(ef) => {
+            let close_opt = try { Option<u64>.Some(std.text.find(ef, "}")?) } catch { NotFound {} => Option<u64>.None }
+            match close_opt {
+                Option.Some(idx) => "${ef[0u64..idx]}, !90200${ef[idx..ef.len()]}$def_line"
+                Option.None => "${ef}!llvm.module.flags = !{!90200}\n$def_line"
+            }
+        }
+        Option.None => "!llvm.module.flags = !{!90200}\n$def_line"
     }
 }
 
@@ -651,6 +676,8 @@ priv fn shard_tag_key(tag: u64, rkeys: [str], fkeys: [str], gkeys: [str]) -> vie
 pub fn shard_finish(assembly: ShardAssembly, cfg: ShardConfig) -> str fails { BodyGap } {
     let target = target_from_triple(cfg.target) ?? fail BodyGap { reason: "unknown shard target" }
     let layout = shard_layout(target)
+    let ir_triple = llvm_ir_triple(target, cfg.target)
+    let module_flags = target_module_flags_ir(target, assembly.debug_flag)
     let rkeys = assembly.rows.keys_view()
     let rvals = assembly.rows.values_view()
     let fkeys = assembly.fns.keys_view()
@@ -658,17 +685,16 @@ pub fn shard_finish(assembly: ShardAssembly, cfg: ShardConfig) -> str fails { Bo
     let gkeys = assembly.glue.keys_view()
     let gvals = assembly.glue.values_view()
     let nr = rkeys.len(); let nf = fkeys.len(); let ng = gkeys.len()
-    let cap: u64 = 128u64 + layout.len() + cfg.target.len()
+    let cap: u64 = 128u64 + layout.len() + ir_triple.len() + module_flags.len()
     for i in 0..nr { cap = cap + rvals[i].len() }
     for i in 0..nf { cap = cap + ir_fn_size_est(fvals[i]) }
     for i in 0..ng { cap = cap + ir_glue_size_est(gvals[i]) }
-    if assembly.debug_flag is .Some(value) { cap = cap + value.len() }
     let tags: Vec<u64> = Vec.with_capacity(nr + nf + ng)
     for i in 0..nr { tags.push(i << 2u64) }
     for i in 0..nf { tags.push((i << 2u64) | 1u64) }
     for i in 0..ng { tags.push((i << 2u64) | 2u64) }
     tags.sort_by(|a: u64, b: u64| -> Ordering { std.text.cmp(shard_tag_key(a, rkeys, fkeys, gkeys), shard_tag_key(b, rkeys, fkeys, gkeys)) })
-    let out = str_cap_seed(cap, "source_filename = \"blood\"\ntarget datalayout = \""); out.push(layout); out.push("\"\ntarget triple = \""); out.push(cfg.target); out.push("\"\n")
+    let out = str_cap_seed(cap, "source_filename = \"blood\"\ntarget datalayout = \""); out.push(layout); out.push("\"\ntarget triple = \""); out.push(ir_triple); out.push("\"\n")
     for i in 0..tags.len() {
         let tag = tags[i]
         let kind = tag & 3u64
@@ -691,7 +717,7 @@ pub fn shard_finish(assembly: ShardAssembly, cfg: ShardConfig) -> str fails { Bo
         }
         out.push("}\n")
     }
-    if assembly.debug_flag is .Some(value) { out.push(value) }
+    if module_flags != "" { out.push(module_flags) }
     out
 }
 

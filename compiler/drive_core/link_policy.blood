@@ -18,7 +18,7 @@ namespace blood.drive_core;
 /// `<rt_prefix>_*` ([[cdylib_host_hooks_for]]); empty keeps the `blood_*` spellings.
 /// `debug_symbols` requests an ELF build ID and asks macOS linked images to run `dsymutil` into a staged `.dSYM` bundle and
 /// publish it atomically beside `out_path` (set only for `--symbols`, never plain `--dev`).
-pub struct LinkPlan { objects: Vec<str>, out_path: str, purpose: EmitPurpose = EmitPurpose.Test, target: Target, keep_syms: bool = false, debug_symbols: bool = false, kind: LinkKind = LinkKind.Executable, export_symbols: Option<Vec<str>> = Option.None, state_abi: Option<compiler.StateAbiHash> = Option.None, thinlto_cache_dir: Option<str> = Option.None, wasm_lto_features: str = "", lto_cpu: str = "", lto_features: str = "", knobs: LinkKnobs = LinkKnobs {}, rt_prefix: str = "" }
+pub struct LinkPlan { objects: Vec<str>, out_path: str, purpose: EmitPurpose = EmitPurpose.Test, target: Target, keep_syms: bool = false, debug_symbols: bool = false, kind: LinkKind = LinkKind.Executable, export_symbols: Option<Vec<str>> = Option.None, state_abi: Option<compiler.StateAbiHash> = Option.None, thinlto_cache_dir: Option<str> = Option.None, wasm_lto_features: str = "", lto_cpu: str = "", lto_features: str = "", knobs: LinkKnobs = LinkKnobs {}, rt_prefix: str = "", linker_script: Option<str> = Option.None }
 
 @derive(Eq, bind.Pack, Copy)
 pub enum LinkKind { Executable, HostExport, Dylib, CDylib, StaticLib }
@@ -98,11 +98,12 @@ pub fn link_target_flag(target: Target) -> str {
 }
 
 /// Effective `--target=...` flag rendered at the compiler/linker process boundary for `target`:
-/// Darwin's deployment pin on Mach-O, and `--target=<canonical triple>` on COFF, ELF and Wasm.
+/// Darwin's deployment pin on Mach-O, and `--target=<LLVM backend triple>` on COFF, ELF and Wasm
+/// (emitting `riscv32-unknown-none-elf` for bare-metal RV32 profiles).
 pub fn link_effective_target_flag(target: Target) -> str {
     match target.obj_format() {
         compiler.ObjFormat.MachO => "--target=${compiler.apple_link_triple(target.llvm_target())}"
-        compiler.ObjFormat.Coff | compiler.ObjFormat.Elf | compiler.ObjFormat.Wasm => "--target=${target.triple()}"
+        compiler.ObjFormat.Coff | compiler.ObjFormat.Elf | compiler.ObjFormat.Wasm => "--target=${target.llvm_triple()}"
     }
 }
 

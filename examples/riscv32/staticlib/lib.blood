@@ -1,0 +1,51 @@
+/// Bare-metal 32-bit RISC-V static library (`--emit staticlib --emit-header`) verifying C11 ABI
+/// compatibility across both `riscv32imac` (`ilp32`) and `riscv32imafc` (`ilp32f`).
+namespace rv32lib;
+
+@repr(C) @derive(Copy)
+pub struct Vec2f {
+    pub x: f32,
+    pub y: f32,
+}
+
+@repr(C) @derive(Copy)
+pub struct TaggedReading {
+    pub value: f32,
+    pub tag: u32,
+}
+
+@repr(C) @derive(Copy)
+pub struct Big4 {
+    pub a: u32,
+    pub b: u32,
+    pub c: u32,
+    pub d: u32,
+}
+
+@export("rv32_vec2_add")
+pub fn vec2_add(move a: Vec2f, move b: Vec2f) -> Vec2f {
+    Vec2f { x: a.x + b.x, y: a.y + b.y }
+}
+
+@export("rv32_reading_scale")
+pub fn reading_scale(move r: TaggedReading, scale: f32) -> TaggedReading {
+    TaggedReading { value: r.value * scale, tag: r.tag + 1u32 }
+}
+
+@export("rv32_big4_rotate")
+pub fn big4_rotate(move v: Big4) -> Big4 {
+    Big4 { a: v.b, b: v.c, c: v.d, d: v.a }
+}
+
+@export("rv32_sum_heap")
+pub fn sum_heap(n: u32) -> u32 {
+    let xs: Vec<u32> = []
+    for i in 1u32..(n + 1u32) {
+        xs.push(i)
+    }
+    let total: u32 = 0u32
+    for v in xs {
+        total += v
+    }
+    total
+}

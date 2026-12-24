@@ -1,0 +1,561 @@
+/// Standalone `weak hidden` compiler-rt builtins for bare-metal 32-bit RISC-V (`RV32IMAC` and
+/// `RV32IMAFC`).
+///
+/// Supplies every runtime helper LLVM lowers to on `riscv32-unknown-none-elf` without requiring an
+/// external `libgcc.a`, `libclang_rt.builtins`, or `libm.a`:
+/// - 64-bit and 128-bit integer division/remainder (`__udivmoddi4`, `__udivdi3`, `__umoddi3`,
+///   `__divdi3`, `__moddi3`, `__udivmodti4`, `__udivti3`, `__umodti3`, `__divti3`, `__modti3`)
+///   and 128-bit arithmetic right shift (`__ashrti3`; `__multi3`, `__ashlti3`, `__lshrti3` come
+///   from `freestanding.blood` / `wasm_math.blood`).
+/// - 64-bit atomic libcalls (`__atomic_{load,store,exchange,compare_exchange,fetch_*}_8`), since
+///   RV32A provides native 32-bit atomics only.
+/// - IEEE-754 round-to-nearest-even binary32 (`sf`) and binary64 (`df`) software floating-point
+///   arithmetic, comparisons, integer conversions, cross-precision casts, `sqrt`/`sqrtf`, and
+///   rounding (`floor`/`ceil`/`trunc`/`round`). Every helper is implemented purely with integer
+///   bit operations so it compiles without self-recursion on both soft-float `ilp32` and
+///   single-float `ilp32f` (with LLVM lowering each signature to the active target ABI).
+///
+/// Every exported symbol uses `weak hidden` linkage inside `#0` (`"no-builtins"`), so:
+/// 1. `ld.lld --gc-sections` drops every unused builtin to zero bytes in standalone executables.
+/// 2. `--emit staticlib` links cleanly alongside C toolchains / Newlib / ESP-IDF without symbol
+///    collisions (host strong definitions win automatically).
+namespace compiler;
+
+/// Emit all RV32 standalone compiler-rt builtins into `out`.
+pub fn push_riscv32_builtins(mut out: str) {
+    let link = "weak hidden "
+    push_rv32_int_div_builtins(mut out, link)
+    push_rv32_i128_builtins(mut out, link)
+    push_rv32_atomic64_builtins(mut out, link)
+    push_rv32_sf_builtins(mut out, link)
+    push_rv32_df_builtins(mut out, link)
+    push_rv32_fp_cross_builtins(mut out, link)
+    push_rv32_fp_round_builtins(mut out, link)
+}
+
+/// 64-bit integer division and remainder (`__udivmoddi4`, `__udivdi3`, `__umoddi3`, `__divdi3`, `__moddi3`).
+priv fn push_rv32_int_div_builtins(mut out: str, link: str) {
+    push_ir_fn(mut out, "define ${link}i64 @__udivmoddi4(i64 %n, i64 %d, ptr %rem_out) #0", [
+        ("entry", ["%dz = icmp eq i64 %d, 0", "br i1 %dz, label %zero_d, label %chk_lt"]),
+        ("zero_d", ["%hrz = icmp ne ptr %rem_out, null", "br i1 %hrz, label %st_z, label %ret_z"]),
+        ("st_z", ["store i64 0, ptr %rem_out, align 8", "br label %ret_z"]),
+        ("ret_z", ["ret i64 0"]),
+        ("chk_lt", ["%lt = icmp ult i64 %n, %d", "br i1 %lt, label %small, label %init"]),
+        ("small", ["%hrs = icmp ne ptr %rem_out, null", "br i1 %hrs, label %st_s, label %ret_s"]),
+        ("st_s", ["store i64 %n, ptr %rem_out, align 8", "br label %ret_s"]),
+        ("ret_s", ["ret i64 0"]),
+        ("init", ["%lzn = call i64 @llvm.ctlz.i64(i64 %n, i1 true)", "%lzd = call i64 @llvm.ctlz.i64(i64 %d, i1 true)", "%sh = sub i64 %lzd, %lzn", "%d0 = shl i64 %d, %sh", "%b0 = shl i64 1, %sh", "br label %loop"]),
+        ("loop", ["%rem = phi i64 [ %n, %init ], [ %rem1, %loop ]", "%q = phi i64 [ 0, %init ], [ %q1, %loop ]", "%ds = phi i64 [ %d0, %init ], [ %ds1, %loop ]", "%bit = phi i64 [ %b0, %init ], [ %bit1, %loop ]", "%ge = icmp uge i64 %rem, %ds", "%subr = sub i64 %rem, %ds", "%rem1 = select i1 %ge, i64 %subr, i64 %rem", "%orq = or i64 %q, %bit", "%q1 = select i1 %ge, i64 %orq, i64 %q", "%ds1 = lshr i64 %ds, 1", "%bit1 = lshr i64 %bit, 1", "%more = icmp ne i64 %bit1, 0", "br i1 %more, label %loop, label %done"]),
+        ("done", ["%hr = icmp ne ptr %rem_out, null", "br i1 %hr, label %st_r, label %ret_q"]),
+        ("st_r", ["store i64 %rem1, ptr %rem_out, align 8", "br label %ret_q"]),
+        ("ret_q", ["ret i64 %q1"]),
+    ])
+    push_ir_fn(mut out, "define ${link}i64 @__udivdi3(i64 %n, i64 %d) #0", [
+        ("entry", ["%q = tail call i64 @__udivmoddi4(i64 %n, i64 %d, ptr null)", "ret i64 %q"]),
+    ])
+    push_ir_fn(mut out, "define ${link}i64 @__umoddi3(i64 %n, i64 %d) #0", [
+        ("entry", ["%rslot = alloca i64, align 8", "%q = call i64 @__udivmoddi4(i64 %n, i64 %d, ptr nonnull %rslot)", "%r = load i64, ptr %rslot, align 8", "ret i64 %r"]),
+    ])
+    push_ir_fn(mut out, "define ${link}i64 @__divdi3(i64 %n, i64 %d) #0", [
+        ("entry", ["%sn = ashr i64 %n, 63", "%sd = ashr i64 %d, 63", "%xn = xor i64 %n, %sn", "%an = sub i64 %xn, %sn", "%xd = xor i64 %d, %sd", "%ad = sub i64 %xd, %sd", "%q = call i64 @__udivmoddi4(i64 %an, i64 %ad, ptr null)", "%sr = xor i64 %sn, %sd", "%xq = xor i64 %q, %sr", "%res = sub i64 %xq, %sr", "ret i64 %res"]),
+    ])
+    push_ir_fn(mut out, "define ${link}i64 @__moddi3(i64 %n, i64 %d) #0", [
+        ("entry", ["%rslot = alloca i64, align 8", "%sn = ashr i64 %n, 63", "%sd = ashr i64 %d, 63", "%xn = xor i64 %n, %sn", "%an = sub i64 %xn, %sn", "%xd = xor i64 %d, %sd", "%ad = sub i64 %xd, %sd", "%q = call i64 @__udivmoddi4(i64 %an, i64 %ad, ptr nonnull %rslot)", "%r = load i64, ptr %rslot, align 8", "%xr = xor i64 %r, %sn", "%res = sub i64 %xr, %sn", "ret i64 %res"]),
+    ])
+}
+
+/// 128-bit arithmetic shift right (`__ashrti3`) and 128-bit division/remainder (`__udivmodti4` etc.).
+priv fn push_rv32_i128_builtins(mut out: str, link: str) {
+    push_ir_fn(mut out, "define ${link}i128 @__ashrti3(i128 %a, i32 %b) #0", [
+        ("entry", ["%lo = trunc i128 %a to i64", "%hi128 = lshr i128 %a, 64", "%hi = trunc i128 %hi128 to i64", "%is0 = icmp eq i32 %b, 0", "br i1 %is0, label %ret_a, label %chk64"]),
+        ("ret_a", ["ret i128 %a"]),
+        ("chk64", ["%big = icmp uge i32 %b, 64", "br i1 %big, label %ge64, label %lt64"]),
+        ("ge64", ["%s64 = sub i32 %b, 64", "%s = zext i32 %s64 to i64", "%rlo = ashr i64 %hi, %s", "%rhi = ashr i64 %hi, 63", "%z0 = zext i64 %rlo to i128", "%z1 = zext i64 %rhi to i128", "%sh1 = shl i128 %z1, 64", "%res_g = or i128 %sh1, %z0", "ret i128 %res_g"]),
+        ("lt64", ["%sh = zext i32 %b to i64", "%inv = sub i64 64, %sh", "%lo_p = lshr i64 %lo, %sh", "%hi_p = shl i64 %hi, %inv", "%nlo = or i64 %lo_p, %hi_p", "%nhi = ashr i64 %hi, %sh", "%zl = zext i64 %nlo to i128", "%zh = zext i64 %nhi to i128", "%zhs = shl i128 %zh, 64", "%res_l = or i128 %zhs, %zl", "ret i128 %res_l"]),
+    ])
+    push_ir_fn(mut out, "define ${link}i128 @__udivmodti4(i128 %n, i128 %d, ptr %rem_out) #0", [
+        ("entry", ["%dz = icmp eq i128 %d, 0", "br i1 %dz, label %zero_d, label %chk_lt"]),
+        ("zero_d", ["%hrz = icmp ne ptr %rem_out, null", "br i1 %hrz, label %st_z, label %ret_z"]),
+        ("st_z", ["store i128 0, ptr %rem_out, align 8", "br label %ret_z"]),
+        ("ret_z", ["ret i128 0"]),
+        ("chk_lt", ["%lt = icmp ult i128 %n, %d", "br i1 %lt, label %small, label %loop"]),
+        ("small", ["%hrs = icmp ne ptr %rem_out, null", "br i1 %hrs, label %st_s, label %ret_s"]),
+        ("st_s", ["store i128 %n, ptr %rem_out, align 8", "br label %ret_s"]),
+        ("ret_s", ["ret i128 0"]),
+        ("loop", ["%i = phi i32 [ 0, %chk_lt ], [ %i1, %loop ]", "%rem = phi i128 [ 0, %chk_lt ], [ %rem2, %loop ]", "%q = phi i128 [ 0, %chk_lt ], [ %q2, %loop ]", "%num = phi i128 [ %n, %chk_lt ], [ %num1, %loop ]", "%top = lshr i128 %num, 127", "%num1 = shl i128 %num, 1", "%rem_s = shl i128 %rem, 1", "%rem1 = or i128 %rem_s, %top", "%q_s = shl i128 %q, 1", "%ge = icmp uge i128 %rem1, %d", "%subr = sub i128 %rem1, %d", "%rem2 = select i1 %ge, i128 %subr, i128 %rem1", "%q_or = or i128 %q_s, 1", "%q2 = select i1 %ge, i128 %q_or, i128 %q_s", "%i1 = add i32 %i, 1", "%more = icmp ult i32 %i1, 128", "br i1 %more, label %loop, label %done"]),
+        ("done", ["%hr = icmp ne ptr %rem_out, null", "br i1 %hr, label %st_r, label %ret_q"]),
+        ("st_r", ["store i128 %rem2, ptr %rem_out, align 8", "br label %ret_q"]),
+        ("ret_q", ["ret i128 %q2"]),
+    ])
+    push_ir_fn(mut out, "define ${link}i128 @__udivti3(i128 %n, i128 %d) #0", [
+        ("entry", ["%q = tail call i128 @__udivmodti4(i128 %n, i128 %d, ptr null)", "ret i128 %q"]),
+    ])
+    push_ir_fn(mut out, "define ${link}i128 @__umodti3(i128 %n, i128 %d) #0", [
+        ("entry", ["%rslot = alloca i128, align 8", "%q = call i128 @__udivmodti4(i128 %n, i128 %d, ptr nonnull %rslot)", "%r = load i128, ptr %rslot, align 8", "ret i128 %r"]),
+    ])
+    push_ir_fn(mut out, "define ${link}i128 @__divti3(i128 %n, i128 %d) #0", [
+        ("entry", ["%sn = ashr i128 %n, 127", "%sd = ashr i128 %d, 127", "%xn = xor i128 %n, %sn", "%an = sub i128 %xn, %sn", "%xd = xor i128 %d, %sd", "%ad = sub i128 %xd, %sd", "%q = call i128 @__udivmodti4(i128 %an, i128 %ad, ptr null)", "%sr = xor i128 %sn, %sd", "%xq = xor i128 %q, %sr", "%res = sub i128 %xq, %sr", "ret i128 %res"]),
+    ])
+    push_ir_fn(mut out, "define ${link}i128 @__modti3(i128 %n, i128 %d) #0", [
+        ("entry", ["%rslot = alloca i128, align 8", "%sn = ashr i128 %n, 127", "%sd = ashr i128 %d, 127", "%xn = xor i128 %n, %sn", "%an = sub i128 %xn, %sn", "%xd = xor i128 %d, %sd", "%ad = sub i128 %xd, %sd", "%q = call i128 @__udivmodti4(i128 %an, i128 %ad, ptr nonnull %rslot)", "%r = load i128, ptr %rslot, align 8", "%xr = xor i128 %r, %sn", "%res = sub i128 %xr, %sn", "ret i128 %res"]),
+    ])
+}
+
+/// 64-bit atomic libcalls for RV32A (single-hart fenced fallbacks; `weak hidden` so multi-hart or
+/// interrupt-driven RTOS HALs can override with critical-section implementations).
+priv fn push_rv32_atomic64_builtins(mut out: str, link: str) {
+    push_ir_fn(mut out, "define ${link}i64 @__atomic_load_8(ptr %p, i32 %ord) #0", [
+        ("entry", ["fence seq_cst", "%v = load volatile i64, ptr %p, align 8", "fence seq_cst", "ret i64 %v"]),
+    ])
+    push_ir_fn(mut out, "define ${link}void @__atomic_store_8(ptr %p, i64 %val, i32 %ord) #0", [
+        ("entry", ["fence seq_cst", "store volatile i64 %val, ptr %p, align 8", "fence seq_cst", "ret void"]),
+    ])
+    push_ir_fn(mut out, "define ${link}i64 @__atomic_exchange_8(ptr %p, i64 %val, i32 %ord) #0", [
+        ("entry", ["fence seq_cst", "%old = load volatile i64, ptr %p, align 8", "store volatile i64 %val, ptr %p, align 8", "fence seq_cst", "ret i64 %old"]),
+    ])
+    push_ir_fn(mut out, "define ${link}zeroext i1 @__atomic_compare_exchange_8(ptr %p, ptr %exp_p, i64 %des, i32 %succ, i32 %fail) #0", [
+        ("entry", ["fence seq_cst", "%cur = load volatile i64, ptr %p, align 8", "%exp = load i64, ptr %exp_p, align 8", "%eq = icmp eq i64 %cur, %exp", "br i1 %eq, label %ok, label %no"]),
+        ("ok", ["store volatile i64 %des, ptr %p, align 8", "fence seq_cst", "ret i1 true"]),
+        ("no", ["store i64 %cur, ptr %exp_p, align 8", "fence seq_cst", "ret i1 false"]),
+    ])
+    for (name, op) in [("add", "add"), ("sub", "sub"), ("and", "and"), ("or", "or"), ("xor", "xor")] {
+        push_ir_fn(mut out, "define ${link}i64 @__atomic_fetch_${name}_8(ptr %p, i64 %val, i32 %ord) #0", [
+            ("entry", ["fence seq_cst", "%old = load volatile i64, ptr %p, align 8", "%nxt = $op i64 %old, %val", "store volatile i64 %nxt, ptr %p, align 8", "fence seq_cst", "ret i64 %old"]),
+        ])
+    }
+}
+
+/// IEEE-754 binary32 (`float`) software arithmetic, comparisons, conversions, and `sqrtf`.
+priv fn push_rv32_sf_builtins(mut out: str, link: str) {
+    // Shared binary32 round-to-nearest-even packer.
+    // `sign` is 0 or 0x80000000; `exp` is unbiased exponent; `sig27` has leading 1 at bit 26
+    // (bits 26..3 = 24-bit significand, bits 2..0 = Guard/Round/Sticky).
+    push_ir_fn(mut out, "define private float @__blood_rv32_sf_pack(i32 %sign, i32 %exp, i32 %sig27) #0", [
+        ("entry", ["%b0 = add i32 %exp, 127", "%is_sub = icmp sle i32 %b0, 0", "br i1 %is_sub, label %subnorm, label %round"]),
+        ("subnorm", ["%rsh = sub i32 1, %b0", "%all_s = icmp uge i32 %rsh, 27", "br i1 %all_s, label %sub_tiny, label %sub_sh"]),
+        ("sub_tiny", ["br label %round"]),
+        ("sub_sh", ["%hi = lshr i32 %sig27, %rsh", "%inv = sub i32 32, %rsh", "%lost = shl i32 %sig27, %inv", "%st = icmp ne i32 %lost, 0", "%sb = zext i1 %st to i32", "%ss = or i32 %hi, %sb", "br label %round"]),
+        ("round", ["%biased = phi i32 [ %b0, %entry ], [ 0, %sub_tiny ], [ 0, %sub_sh ]", "%sig = phi i32 [ %sig27, %entry ], [ 1, %sub_tiny ], [ %ss, %sub_sh ]", "%mant = lshr i32 %sig, 3", "%grs = and i32 %sig, 7", "%lsb = and i32 %mant, 1", "%gt4 = icmp ugt i32 %grs, 4", "%eq4 = icmp eq i32 %grs, 4", "%odd = icmp ne i32 %lsb, 0", "%tie = and i1 %eq4, %odd", "%inc = or i1 %gt4, %tie", "%inc32 = zext i1 %inc to i32", "%rmant = add i32 %mant, %inc32", "%is_z = icmp eq i32 %biased, 0", "br i1 %is_z, label %pack_sub, label %pack_norm"]),
+        ("pack_sub", ["%up = icmp uge i32 %rmant, 8388608", "%fe_s = zext i1 %up to i32", "%fm_s = select i1 %up, i32 0, i32 %rmant", "br label %finish"]),
+        ("pack_norm", ["%ovm = icmp uge i32 %rmant, 16777216", "%fe_n = add i32 %biased, 1", "%fe_r = select i1 %ovm, i32 %fe_n, i32 %biased", "%mm = and i32 %rmant, 8388607", "%fm_r = select i1 %ovm, i32 0, i32 %mm", "br label %finish"]),
+        ("finish", ["%fexp = phi i32 [ %fe_s, %pack_sub ], [ %fe_r, %pack_norm ]", "%fmant = phi i32 [ %fm_s, %pack_sub ], [ %fm_r, %pack_norm ]", "%inf = icmp sge i32 %fexp, 255", "br i1 %inf, label %ret_inf, label %ret_fin"]),
+        ("ret_inf", ["%ib = or i32 %sign, 2139095040", "%ifv = bitcast i32 %ib to float", "ret float %ifv"]),
+        ("ret_fin", ["%es = shl i32 %fexp, 23", "%b1 = or i32 %sign, %es", "%bits = or i32 %b1, %fmant", "%fv = bitcast i32 %bits to float", "ret float %fv"]),
+    ])
+
+    // Binary32 add/sub.
+    push_ir_fn(mut out, "define ${link}float @__subsf3(float %a, float %b) #0", [
+        ("entry", ["%ub = bitcast float %b to i32", "%nb = xor i32 %ub, -2147483648", "%fb = bitcast i32 %nb to float", "%r = tail call float @__addsf3(float %a, float %fb)", "ret float %r"]),
+    ])
+    push_ir_fn(mut out, "define ${link}float @__addsf3(float %a, float %b) #0", [
+        ("entry", ["%ua = bitcast float %a to i32", "%ub = bitcast float %b to i32", "%aa = and i32 %ua, 2147483647", "%ab = and i32 %ub, 2147483647", "%a_sp = icmp uge i32 %aa, 2139095040", "%b_sp = icmp uge i32 %ab, 2139095040", "%any_sp = or i1 %a_sp, %b_sp", "br i1 %any_sp, label %special, label %chk_zero"]),
+        ("special", ["%a_nan = icmp ugt i32 %aa, 2139095040", "%b_nan = icmp ugt i32 %ab, 2139095040", "%any_nan = or i1 %a_nan, %b_nan", "br i1 %any_nan, label %ret_nan, label %inf_chk"]),
+        ("inf_chk", ["%both_inf = and i1 %a_sp, %b_sp", "%diff_s = icmp ne i32 %ua, %ub", "%inf_sub = and i1 %both_inf, %diff_s", "br i1 %inf_sub, label %ret_nan, label %ret_inf"]),
+        ("ret_inf", ["%ir = select i1 %a_sp, float %a, float %b", "ret float %ir"]),
+        ("ret_nan", ["%nf = bitcast i32 2143289344 to float", "ret float %nf"]),
+        ("chk_zero", ["%az = icmp eq i32 %aa, 0", "%bz = icmp eq i32 %ab, 0", "%any_z = or i1 %az, %bz", "br i1 %any_z, label %zero_case, label %order"]),
+        ("zero_case", ["%both_z = and i1 %az, %bz", "br i1 %both_z, label %both_zero, label %one_zero"]),
+        ("both_zero", ["%zs = and i32 %ua, %ub", "%zf = bitcast i32 %zs to float", "ret float %zf"]),
+        ("one_zero", ["%oz = select i1 %az, float %b, float %a", "ret float %oz"]),
+        ("order", ["%swap = icmp ult i32 %aa, %ab", "%u0 = select i1 %swap, i32 %ub, i32 %ua", "%u1 = select i1 %swap, i32 %ua, i32 %ub", "%s0 = and i32 %u0, -2147483648", "%s1 = and i32 %u1, -2147483648", "%er0 = lshr i32 %u0, 23", "%er0m = and i32 %er0, 255", "%er1 = lshr i32 %u1, 23", "%er1m = and i32 %er1, 255", "%m0r = and i32 %u0, 8388607", "%m1r = and i32 %u1, 8388607", "%z0 = icmp eq i32 %er0m, 0", "%z1 = icmp eq i32 %er1m, 0", "%e0_sub = sub i32 %er0m, 127", "%exp0 = select i1 %z0, i32 -126, i32 %e0_sub", "%e1_sub = sub i32 %er1m, 127", "%exp1 = select i1 %z1, i32 -126, i32 %e1_sub", "%imp0 = or i32 %m0r, 8388608", "%imp1 = or i32 %m1r, 8388608", "%sig0_24 = select i1 %z0, i32 %m0r, i32 %imp0", "%sig1_24 = select i1 %z1, i32 %m1r, i32 %imp1", "%sig0 = shl i32 %sig0_24, 3", "%sig1 = shl i32 %sig1_24, 3", "%diff = sub i32 %exp0, %exp1", "%far = icmp uge i32 %diff, 27", "br i1 %far, label %align_far, label %align_near"]),
+        ("align_far", ["br label %combine"]),
+        ("align_near", ["%zero_d = icmp eq i32 %diff, 0", "br i1 %zero_d, label %align_zero, label %align_sh"]),
+        ("align_zero", ["br label %combine"]),
+        ("align_sh", ["%al_hi = lshr i32 %sig1, %diff", "%al_inv = sub i32 32, %diff", "%al_lo = shl i32 %sig1, %al_inv", "%al_st = icmp ne i32 %al_lo, 0", "%al_sb = zext i1 %al_st to i32", "%al_val = or i32 %al_hi, %al_sb", "br label %combine"]),
+        ("combine", ["%b_al = phi i32 [ 1, %align_far ], [ %sig1, %align_zero ], [ %al_val, %align_sh ]", "%same = icmp eq i32 %s0, %s1", "br i1 %same, label %do_add, label %do_sub"]),
+        ("do_add", ["%sum_a = add i32 %sig0, %b_al", "br label %norm"]),
+        ("do_sub", ["%sum_s = sub i32 %sig0, %b_al", "%ex_z = icmp eq i32 %sum_s, 0", "br i1 %ex_z, label %ret_pz, label %norm"]),
+        ("ret_pz", ["ret float 0.0"]),
+        ("norm", ["%sum = phi i32 [ %sum_a, %do_add ], [ %sum_s, %do_sub ]", "%lz = call i32 @llvm.ctlz.i32(i32 %sum, i1 true)", "%gt26 = icmp ult i32 %lz, 5", "br i1 %gt26, label %shr1, label %shl_chk"]),
+        ("shr1", ["%st_r = and i32 %sum, 1", "%sr1 = lshr i32 %sum, 1", "%sr = or i32 %sr1, %st_r", "%ep1 = add i32 %exp0, 1", "%rp = tail call float @__blood_rv32_sf_pack(i32 %s0, i32 %ep1, i32 %sr)", "ret float %rp"]),
+        ("shl_chk", ["%lsh = sub i32 %lz, 5", "%sl = shl i32 %sum, %lsh", "%em = sub i32 %exp0, %lsh", "%rm = tail call float @__blood_rv32_sf_pack(i32 %s0, i32 %em, i32 %sl)", "ret float %rm"]),
+    ])
+
+    // Binary32 mul.
+    push_ir_fn(mut out, "define ${link}float @__mulsf3(float %a, float %b) #0", [
+        ("entry", ["%ua = bitcast float %a to i32", "%ub = bitcast float %b to i32", "%x = xor i32 %ua, %ub", "%sign = and i32 %x, -2147483648", "%aa = and i32 %ua, 2147483647", "%ab = and i32 %ub, 2147483647", "%a_sp = icmp uge i32 %aa, 2139095040", "%b_sp = icmp uge i32 %ab, 2139095040", "%any_sp = or i1 %a_sp, %b_sp", "br i1 %any_sp, label %special, label %chk_zero"]),
+        ("special", ["%a_nan = icmp ugt i32 %aa, 2139095040", "%b_nan = icmp ugt i32 %ab, 2139095040", "%az = icmp eq i32 %aa, 0", "%bz = icmp eq i32 %ab, 0", "%n0 = or i1 %a_nan, %b_nan", "%n1 = or i1 %az, %bz", "%bad = or i1 %n0, %n1", "br i1 %bad, label %ret_nan, label %ret_inf"]),
+        ("ret_nan", ["%nf = bitcast i32 2143289344 to float", "ret float %nf"]),
+        ("ret_inf", ["%ib = or i32 %sign, 2139095040", "%ifv = bitcast i32 %ib to float", "ret float %ifv"]),
+        ("chk_zero", ["%az2 = icmp eq i32 %aa, 0", "%bz2 = icmp eq i32 %ab, 0", "%any_z = or i1 %az2, %bz2", "br i1 %any_z, label %ret_z, label %unp_a"]),
+        ("ret_z", ["%zf = bitcast i32 %sign to float", "ret float %zf"]),
+        ("unp_a", ["%era = lshr i32 %aa, 23", "%ma = and i32 %aa, 8388607", "%sub_a = icmp eq i32 %era, 0", "br i1 %sub_a, label %norm_a, label %std_a"]),
+        ("norm_a", ["%lza = call i32 @llvm.ctlz.i32(i32 %ma, i1 true)", "%sha = sub i32 %lza, 8", "%sa_n = shl i32 %ma, %sha", "%ea_n = sub i32 -126, %sha", "br label %unp_b"]),
+        ("std_a", ["%sa_s = or i32 %ma, 8388608", "%ea_s = sub i32 %era, 127", "br label %unp_b"]),
+        ("unp_b", ["%sa = phi i32 [ %sa_n, %norm_a ], [ %sa_s, %std_a ]", "%ea = phi i32 [ %ea_n, %norm_a ], [ %ea_s, %std_a ]", "%erb = lshr i32 %ab, 23", "%mb = and i32 %ab, 8388607", "%sub_b = icmp eq i32 %erb, 0", "br i1 %sub_b, label %norm_b, label %std_b"]),
+        ("norm_b", ["%lzb = call i32 @llvm.ctlz.i32(i32 %mb, i1 true)", "%shb = sub i32 %lzb, 8", "%sb_n = shl i32 %mb, %shb", "%eb_n = sub i32 -126, %shb", "br label %mul_step"]),
+        ("std_b", ["%sb_s = or i32 %mb, 8388608", "%eb_s = sub i32 %erb, 127", "br label %mul_step"]),
+        ("mul_step", ["%sb = phi i32 [ %sb_n, %norm_b ], [ %sb_s, %std_b ]", "%eb = phi i32 [ %eb_n, %norm_b ], [ %eb_s, %std_b ]", "%sa64 = zext i32 %sa to i64", "%sb64 = zext i32 %sb to i64", "%p = mul nuw i64 %sa64, %sb64", "%e_sum = add i32 %ea, %eb", "%hi47 = lshr i64 %p, 47", "%has47 = icmp ne i64 %hi47, 0", "%rsh = select i1 %has47, i64 21, i64 20", "%emask = select i1 %has47, i64 2097151, i64 1048575", "%e_add = zext i1 %has47 to i32", "%ef = add i32 %e_sum, %e_add", "%ph = lshr i64 %p, %rsh", "%pl = and i64 %p, %emask", "%pst = icmp ne i64 %pl, 0", "%psb = zext i1 %pst to i64", "%p27 = or i64 %ph, %psb", "%sig27 = trunc i64 %p27 to i32", "%res = tail call float @__blood_rv32_sf_pack(i32 %sign, i32 %ef, i32 %sig27)", "ret float %res"]),
+    ])
+
+    // Binary32 div using exact 64-bit `__udivmoddi4`.
+    push_ir_fn(mut out, "define ${link}float @__divsf3(float %a, float %b) #0", [
+        ("entry", ["%rslot = alloca i64, align 8", "%ua = bitcast float %a to i32", "%ub = bitcast float %b to i32", "%x = xor i32 %ua, %ub", "%sign = and i32 %x, -2147483648", "%aa = and i32 %ua, 2147483647", "%ab = and i32 %ub, 2147483647", "%a_nan = icmp ugt i32 %aa, 2139095040", "%b_nan = icmp ugt i32 %ab, 2139095040", "%any_nan = or i1 %a_nan, %b_nan", "br i1 %any_nan, label %ret_nan, label %chk_sp"]),
+        ("chk_sp", ["%a_inf = icmp eq i32 %aa, 2139095040", "%b_inf = icmp eq i32 %ab, 2139095040", "%az = icmp eq i32 %aa, 0", "%bz = icmp eq i32 %ab, 0", "%ii = and i1 %a_inf, %b_inf", "%zz = and i1 %az, %bz", "%bad = or i1 %ii, %zz", "br i1 %bad, label %ret_nan, label %chk_inf"]),
+        ("chk_inf", ["%mk_inf = or i1 %a_inf, %bz", "br i1 %mk_inf, label %ret_inf, label %chk_z"]),
+        ("chk_z", ["%mk_z = or i1 %az, %b_inf", "br i1 %mk_z, label %ret_z, label %unp_a"]),
+        ("ret_nan", ["%nf = bitcast i32 2143289344 to float", "ret float %nf"]),
+        ("ret_inf", ["%ib = or i32 %sign, 2139095040", "%ifv = bitcast i32 %ib to float", "ret float %ifv"]),
+        ("ret_z", ["%zf = bitcast i32 %sign to float", "ret float %zf"]),
+        ("unp_a", ["%era = lshr i32 %aa, 23", "%ma = and i32 %aa, 8388607", "%sub_a = icmp eq i32 %era, 0", "br i1 %sub_a, label %norm_a, label %std_a"]),
+        ("norm_a", ["%lza = call i32 @llvm.ctlz.i32(i32 %ma, i1 true)", "%sha = sub i32 %lza, 8", "%sa_n = shl i32 %ma, %sha", "%ea_n = sub i32 -126, %sha", "br label %unp_b"]),
+        ("std_a", ["%sa_s = or i32 %ma, 8388608", "%ea_s = sub i32 %era, 127", "br label %unp_b"]),
+        ("unp_b", ["%sa = phi i32 [ %sa_n, %norm_a ], [ %sa_s, %std_a ]", "%ea = phi i32 [ %ea_n, %norm_a ], [ %ea_s, %std_a ]", "%erb = lshr i32 %ab, 23", "%mb = and i32 %ab, 8388607", "%sub_b = icmp eq i32 %erb, 0", "br i1 %sub_b, label %norm_b, label %std_b"]),
+        ("norm_b", ["%lzb = call i32 @llvm.ctlz.i32(i32 %mb, i1 true)", "%shb = sub i32 %lzb, 8", "%sb_n = shl i32 %mb, %shb", "%eb_n = sub i32 -126, %shb", "br label %div_step"]),
+        ("std_b", ["%sb_s = or i32 %mb, 8388608", "%eb_s = sub i32 %erb, 127", "br label %div_step"]),
+        ("div_step", ["%sb = phi i32 [ %sb_n, %norm_b ], [ %sb_s, %std_b ]", "%eb = phi i32 [ %eb_n, %norm_b ], [ %eb_s, %std_b ]", "%lt = icmp ult i32 %sa, %sb", "%sa_adj = select i1 %lt, i32 27, i32 26", "%e_diff = sub i32 %ea, %eb", "%e_dec = zext i1 %lt to i32", "%ef = sub i32 %e_diff, %e_dec", "%sa64 = zext i32 %sa to i64", "%sh64 = zext i32 %sa_adj to i64", "%num = shl i64 %sa64, %sh64", "%den = zext i32 %sb to i64", "%q = call i64 @__udivmoddi4(i64 %num, i64 %den, ptr nonnull %rslot)", "%rem = load i64, ptr %rslot, align 8", "%st = icmp ne i64 %rem, 0", "%sb_bit = zext i1 %st to i64", "%q27 = or i64 %q, %sb_bit", "%sig27 = trunc i64 %q27 to i32", "%res = tail call float @__blood_rv32_sf_pack(i32 %sign, i32 %ef, i32 %sig27)", "ret float %res"]),
+    ])
+
+    // Binary32 sqrtf via restoring integer square root.
+    push_ir_fn(mut out, "define ${link}float @sqrtf(float %a) #0", [
+        ("entry", ["%u = bitcast float %a to i32", "%abs = and i32 %u, 2147483647", "%z = icmp eq i32 %abs, 0", "br i1 %z, label %ret_a, label %chk_sp"]),
+        ("ret_a", ["ret float %a"]),
+        ("chk_sp", ["%nan = icmp ugt i32 %abs, 2139095040", "br i1 %nan, label %ret_nan, label %chk_neg"]),
+        ("chk_neg", ["%neg = icmp slt i32 %u, 0", "br i1 %neg, label %ret_nan, label %chk_inf"]),
+        ("chk_inf", ["%inf = icmp eq i32 %u, 2139095040", "br i1 %inf, label %ret_a, label %unp"]),
+        ("ret_nan", ["%nf = bitcast i32 2143289344 to float", "ret float %nf"]),
+        ("unp", ["%er = lshr i32 %u, 23", "%m = and i32 %u, 8388607", "%is_sub = icmp eq i32 %er, 0", "br i1 %is_sub, label %sub_u, label %std_u"]),
+        ("sub_u", ["%lz = call i32 @llvm.ctlz.i32(i32 %m, i1 true)", "%sh = sub i32 %lz, 8", "%sn = shl i32 %m, %sh", "%en = sub i32 -126, %sh", "br label %prep"]),
+        ("std_u", ["%ss = or i32 %m, 8388608", "%es = sub i32 %er, 127", "br label %prep"]),
+        ("prep", ["%sig = phi i32 [ %sn, %sub_u ], [ %ss, %std_u ]", "%exp = phi i32 [ %en, %sub_u ], [ %es, %std_u ]", "%odd = and i32 %exp, 1", "%is_odd = icmp ne i32 %odd, 0", "%ef = ashr i32 %exp, 1", "%sig64 = zext i32 %sig to i64", "%rad_sh = select i1 %is_odd, i64 30, i64 29", "%rad = shl i64 %sig64, %rad_sh", "br label %loop"]),
+        ("loop", ["%rem = phi i64 [ %rad, %prep ], [ %rem1, %loop ]", "%root = phi i64 [ 0, %prep ], [ %root1, %loop ]", "%bit = phi i64 [ 4503599627370496, %prep ], [ %bit1, %loop ]", "%cand = add i64 %root, %bit", "%ge = icmp uge i64 %rem, %cand", "%subr = sub i64 %rem, %cand", "%rem1 = select i1 %ge, i64 %subr, i64 %rem", "%r_shr = lshr i64 %root, 1", "%r_add = add i64 %r_shr, %bit", "%root1 = select i1 %ge, i64 %r_add, i64 %r_shr", "%bit1 = lshr i64 %bit, 2", "%more = icmp ne i64 %bit1, 0", "br i1 %more, label %loop, label %done"]),
+        ("done", ["%st = icmp ne i64 %rem1, 0", "%sb = zext i1 %st to i64", "%r27 = or i64 %root1, %sb", "%sig27 = trunc i64 %r27 to i32", "%res = tail call float @__blood_rv32_sf_pack(i32 0, i32 %ef, i32 %sig27)", "ret float %res"]),
+    ])
+
+    // Binary32 comparisons.
+    push_ir_fn(mut out, "define private i32 @__blood_rv32_cmpsf(float %a, float %b, i32 %nan_ret) #0", [
+        ("entry", ["%ua = bitcast float %a to i32", "%ub = bitcast float %b to i32", "%aa = and i32 %ua, 2147483647", "%ab = and i32 %ub, 2147483647", "%an = icmp ugt i32 %aa, 2139095040", "%bn = icmp ugt i32 %ab, 2139095040", "%uno = or i1 %an, %bn", "br i1 %uno, label %ret_nan, label %chk_eq"]),
+        ("ret_nan", ["ret i32 %nan_ret"]),
+        ("chk_eq", ["%both_z = or i32 %aa, %ab", "%bz = icmp eq i32 %both_z, 0", "%same = icmp eq i32 %ua, %ub", "%eq = or i1 %bz, %same", "br i1 %eq, label %ret_eq, label %ord"]),
+        ("ret_eq", ["ret i32 0"]),
+        ("ord", ["%sa = icmp slt i32 %ua, 0", "%sb = icmp slt i32 %ub, 0", "%na = sub i32 0, %aa", "%nb = sub i32 0, %ab", "%oa = select i1 %sa, i32 %na, i32 %aa", "%ob = select i1 %sb, i32 %nb, i32 %ab", "%lt = icmp slt i32 %oa, %ob", "%res = select i1 %lt, i32 -1, i32 1", "ret i32 %res"]),
+    ])
+    for name in ["__eqsf2", "__nesf2", "__ltsf2", "__lesf2"] {
+        push_ir_fn(mut out, "define ${link}i32 @${name}(float %a, float %b) #0", [
+            ("entry", ["%r = tail call i32 @__blood_rv32_cmpsf(float %a, float %b, i32 1)", "ret i32 %r"]),
+        ])
+    }
+    for name in ["__gtsf2", "__gesf2"] {
+        push_ir_fn(mut out, "define ${link}i32 @${name}(float %a, float %b) #0", [
+            ("entry", ["%r = tail call i32 @__blood_rv32_cmpsf(float %a, float %b, i32 -1)", "ret i32 %r"]),
+        ])
+    }
+    push_ir_fn(mut out, "define ${link}i32 @__unordsf2(float %a, float %b) #0", [
+        ("entry", ["%ua = bitcast float %a to i32", "%ub = bitcast float %b to i32", "%aa = and i32 %ua, 2147483647", "%ab = and i32 %ub, 2147483647", "%an = icmp ugt i32 %aa, 2139095040", "%bn = icmp ugt i32 %ab, 2139095040", "%uno = or i1 %an, %bn", "%r = zext i1 %uno to i32", "ret i32 %r"]),
+    ])
+
+    // Binary32 <-> integer conversions.
+    push_ir_fn(mut out, "define ${link}float @__floatunsisf(i32 %a) #0", [
+        ("entry", ["%z = icmp eq i32 %a, 0", "br i1 %z, label %ret_z, label %conv"]),
+        ("ret_z", ["ret float 0.0"]),
+        ("conv", ["%lz = call i32 @llvm.ctlz.i32(i32 %a, i1 true)", "%exp = sub i32 31, %lz", "%big = icmp ult i32 %lz, 5", "br i1 %big, label %shr_c, label %shl_c"]),
+        ("shr_c", ["%rsh = sub i32 5, %lz", "%hi = lshr i32 %a, %rsh", "%inv = sub i32 32, %rsh", "%lo = shl i32 %a, %inv", "%st = icmp ne i32 %lo, 0", "%sb = zext i1 %st to i32", "%s27 = or i32 %hi, %sb", "%r0 = tail call float @__blood_rv32_sf_pack(i32 0, i32 %exp, i32 %s27)", "ret float %r0"]),
+        ("shl_c", ["%lsh = sub i32 %lz, 5", "%s27l = shl i32 %a, %lsh", "%r1 = tail call float @__blood_rv32_sf_pack(i32 0, i32 %exp, i32 %s27l)", "ret float %r1"]),
+    ])
+    push_ir_fn(mut out, "define ${link}float @__floatsisf(i32 %a) #0", [
+        ("entry", ["%neg = icmp slt i32 %a, 0", "%na = sub i32 0, %a", "%ua = select i1 %neg, i32 %na, i32 %a", "%f = call float @__floatunsisf(i32 %ua)", "%fb = bitcast float %f to i32", "%sb = select i1 %neg, i32 -2147483648, i32 0", "%rb = or i32 %fb, %sb", "%res = bitcast i32 %rb to float", "ret float %res"]),
+    ])
+    push_ir_fn(mut out, "define ${link}float @__floatundisf(i64 %a) #0", [
+        ("entry", ["%z = icmp eq i64 %a, 0", "br i1 %z, label %ret_z, label %conv"]),
+        ("ret_z", ["ret float 0.0"]),
+        ("conv", ["%lz = call i64 @llvm.ctlz.i64(i64 %a, i1 true)", "%exp64 = sub i64 63, %lz", "%exp = trunc i64 %exp64 to i32", "%big = icmp ult i64 %lz, 37", "br i1 %big, label %shr_c, label %shl_c"]),
+        ("shr_c", ["%rsh = sub i64 37, %lz", "%hi = lshr i64 %a, %rsh", "%inv = sub i64 64, %rsh", "%lo = shl i64 %a, %inv", "%st = icmp ne i64 %lo, 0", "%sb = zext i1 %st to i64", "%s64 = or i64 %hi, %sb", "%s27 = trunc i64 %s64 to i32", "%r0 = tail call float @__blood_rv32_sf_pack(i32 0, i32 %exp, i32 %s27)", "ret float %r0"]),
+        ("shl_c", ["%lsh = sub i64 %lz, 37", "%s64l = shl i64 %a, %lsh", "%s27l = trunc i64 %s64l to i32", "%r1 = tail call float @__blood_rv32_sf_pack(i32 0, i32 %exp, i32 %s27l)", "ret float %r1"]),
+    ])
+    push_ir_fn(mut out, "define ${link}float @__floatdisf(i64 %a) #0", [
+        ("entry", ["%neg = icmp slt i64 %a, 0", "%na = sub i64 0, %a", "%ua = select i1 %neg, i64 %na, i64 %a", "%f = call float @__floatundisf(i64 %ua)", "%fb = bitcast float %f to i32", "%sb = select i1 %neg, i32 -2147483648, i32 0", "%rb = or i32 %fb, %sb", "%res = bitcast i32 %rb to float", "ret float %res"]),
+    ])
+    push_ir_fn(mut out, "define ${link}i32 @__fixunssfsi(float %a) #0", [
+        ("entry", ["%u = bitcast float %a to i32", "%neg = icmp slt i32 %u, 0", "br i1 %neg, label %ret_z, label %pos"]),
+        ("pos", ["%er = lshr i32 %u, 23", "%exp = sub i32 %er, 127", "%lt0 = icmp slt i32 %exp, 0", "br i1 %lt0, label %ret_z, label %chk_hi"]),
+        ("chk_hi", ["%ge32 = icmp sge i32 %exp, 32", "br i1 %ge32, label %ret_max, label %go"]),
+        ("go", ["%m = and i32 %u, 8388607", "%sig = or i32 %m, 8388608", "%big = icmp sgt i32 %exp, 23", "br i1 %big, label %shl_b, label %shr_b"]),
+        ("shl_b", ["%ls = sub i32 %exp, 23", "%rl = shl i32 %sig, %ls", "ret i32 %rl"]),
+        ("shr_b", ["%rs = sub i32 23, %exp", "%rr = lshr i32 %sig, %rs", "ret i32 %rr"]),
+        ("ret_z", ["ret i32 0"]),
+        ("ret_max", ["ret i32 -1"]),
+    ])
+    push_ir_fn(mut out, "define ${link}i32 @__fixsfsi(float %a) #0", [
+        ("entry", ["%u = bitcast float %a to i32", "%neg = icmp slt i32 %u, 0", "%abs = and i32 %u, 2147483647", "%er = lshr i32 %abs, 23", "%exp = sub i32 %er, 127", "%lt0 = icmp slt i32 %exp, 0", "br i1 %lt0, label %ret_z, label %chk_hi"]),
+        ("chk_hi", ["%ge31 = icmp sge i32 %exp, 31", "br i1 %ge31, label %ovf, label %go"]),
+        ("ovf", ["%ov = select i1 %neg, i32 -2147483648, i32 2147483647", "ret i32 %ov"]),
+        ("go", ["%m = and i32 %abs, 8388607", "%sig = or i32 %m, 8388608", "%big = icmp sgt i32 %exp, 23", "br i1 %big, label %shl_b, label %shr_b"]),
+        ("shl_b", ["%ls = sub i32 %exp, 23", "%vl = shl i32 %sig, %ls", "br label %apply_s"]),
+        ("shr_b", ["%rs = sub i32 23, %exp", "%vr = lshr i32 %sig, %rs", "br label %apply_s"]),
+        ("apply_s", ["%v = phi i32 [ %vl, %shl_b ], [ %vr, %shr_b ]", "%nv = sub i32 0, %v", "%res = select i1 %neg, i32 %nv, i32 %v", "ret i32 %res"]),
+        ("ret_z", ["ret i32 0"]),
+    ])
+    push_ir_fn(mut out, "define ${link}i64 @__fixunssfdi(float %a) #0", [
+        ("entry", ["%u = bitcast float %a to i32", "%neg = icmp slt i32 %u, 0", "br i1 %neg, label %ret_z, label %pos"]),
+        ("pos", ["%er = lshr i32 %u, 23", "%exp = sub i32 %er, 127", "%lt0 = icmp slt i32 %exp, 0", "br i1 %lt0, label %ret_z, label %chk_hi"]),
+        ("chk_hi", ["%ge64 = icmp sge i32 %exp, 64", "br i1 %ge64, label %ret_max, label %go"]),
+        ("go", ["%m = and i32 %u, 8388607", "%sig = or i32 %m, 8388608", "%s64 = zext i32 %sig to i64", "%big = icmp sgt i32 %exp, 23", "br i1 %big, label %shl_b, label %shr_b"]),
+        ("shl_b", ["%ls = sub i32 %exp, 23", "%ls64 = zext i32 %ls to i64", "%rl = shl i64 %s64, %ls64", "ret i64 %rl"]),
+        ("shr_b", ["%rs = sub i32 23, %exp", "%rs64 = zext i32 %rs to i64", "%rr = lshr i64 %s64, %rs64", "ret i64 %rr"]),
+        ("ret_z", ["ret i64 0"]),
+        ("ret_max", ["ret i64 -1"]),
+    ])
+    push_ir_fn(mut out, "define ${link}i64 @__fixsfdi(float %a) #0", [
+        ("entry", ["%u = bitcast float %a to i32", "%neg = icmp slt i32 %u, 0", "%abs = and i32 %u, 2147483647", "%er = lshr i32 %abs, 23", "%exp = sub i32 %er, 127", "%lt0 = icmp slt i32 %exp, 0", "br i1 %lt0, label %ret_z, label %chk_hi"]),
+        ("chk_hi", ["%ge63 = icmp sge i32 %exp, 63", "br i1 %ge63, label %ovf, label %go"]),
+        ("ovf", ["%ov = select i1 %neg, i64 -9223372036854775808, i64 9223372036854775807", "ret i64 %ov"]),
+        ("go", ["%m = and i32 %abs, 8388607", "%sig = or i32 %m, 8388608", "%s64 = zext i32 %sig to i64", "%big = icmp sgt i32 %exp, 23", "br i1 %big, label %shl_b, label %shr_b"]),
+        ("shl_b", ["%ls = sub i32 %exp, 23", "%ls64 = zext i32 %ls to i64", "%vl = shl i64 %s64, %ls64", "br label %apply_s"]),
+        ("shr_b", ["%rs = sub i32 23, %exp", "%rs64 = zext i32 %rs to i64", "%vr = lshr i64 %s64, %rs64", "br label %apply_s"]),
+        ("apply_s", ["%v = phi i64 [ %vl, %shl_b ], [ %vr, %shr_b ]", "%nv = sub i64 0, %v", "%res = select i1 %neg, i64 %nv, i64 %v", "ret i64 %res"]),
+        ("ret_z", ["ret i64 0"]),
+    ])
+}
+
+/// IEEE-754 binary64 (`double`) software arithmetic, comparisons, conversions, and `sqrt`.
+priv fn push_rv32_df_builtins(mut out: str, link: str) {
+    // Shared binary64 round-to-nearest-even packer.
+    // `sign` is 0 or 0x8000000000000000; `exp` is unbiased exponent; `sig56` has leading 1 at bit 55
+    // (bits 55..3 = 53-bit significand, bits 2..0 = Guard/Round/Sticky).
+    push_ir_fn(mut out, "define private double @__blood_rv32_df_pack(i64 %sign, i32 %exp, i64 %sig56) #0", [
+        ("entry", ["%b0 = add i32 %exp, 1023", "%is_sub = icmp sle i32 %b0, 0", "br i1 %is_sub, label %subnorm, label %round"]),
+        ("subnorm", ["%rsh32 = sub i32 1, %b0", "%all_s = icmp uge i32 %rsh32, 56", "br i1 %all_s, label %sub_tiny, label %sub_sh"]),
+        ("sub_tiny", ["br label %round"]),
+        ("sub_sh", ["%rsh = zext i32 %rsh32 to i64", "%hi = lshr i64 %sig56, %rsh", "%inv = sub i64 64, %rsh", "%lost = shl i64 %sig56, %inv", "%st = icmp ne i64 %lost, 0", "%sb = zext i1 %st to i64", "%ss = or i64 %hi, %sb", "br label %round"]),
+        ("round", ["%biased = phi i32 [ %b0, %entry ], [ 0, %sub_tiny ], [ 0, %sub_sh ]", "%sig = phi i64 [ %sig56, %entry ], [ 1, %sub_tiny ], [ %ss, %sub_sh ]", "%mant = lshr i64 %sig, 3", "%grs = and i64 %sig, 7", "%lsb = and i64 %mant, 1", "%gt4 = icmp ugt i64 %grs, 4", "%eq4 = icmp eq i64 %grs, 4", "%odd = icmp ne i64 %lsb, 0", "%tie = and i1 %eq4, %odd", "%inc = or i1 %gt4, %tie", "%inc64 = zext i1 %inc to i64", "%rmant = add i64 %mant, %inc64", "%is_z = icmp eq i32 %biased, 0", "br i1 %is_z, label %pack_sub, label %pack_norm"]),
+        ("pack_sub", ["%up = icmp uge i64 %rmant, 4503599627370496", "%fe_s = zext i1 %up to i32", "%fm_s = select i1 %up, i64 0, i64 %rmant", "br label %finish"]),
+        ("pack_norm", ["%ovm = icmp uge i64 %rmant, 9007199254740992", "%fe_n = add i32 %biased, 1", "%fe_r = select i1 %ovm, i32 %fe_n, i32 %biased", "%mm = and i64 %rmant, 4503599627370495", "%fm_r = select i1 %ovm, i64 0, i64 %mm", "br label %finish"]),
+        ("finish", ["%fexp = phi i32 [ %fe_s, %pack_sub ], [ %fe_r, %pack_norm ]", "%fmant = phi i64 [ %fm_s, %pack_sub ], [ %fm_r, %pack_norm ]", "%inf = icmp sge i32 %fexp, 2047", "br i1 %inf, label %ret_inf, label %ret_fin"]),
+        ("ret_inf", ["%ib = or i64 %sign, 9218868437227405312", "%ifv = bitcast i64 %ib to double", "ret double %ifv"]),
+        ("ret_fin", ["%fe64 = zext i32 %fexp to i64", "%es = shl i64 %fe64, 52", "%b1 = or i64 %sign, %es", "%bits = or i64 %b1, %fmant", "%fv = bitcast i64 %bits to double", "ret double %fv"]),
+    ])
+
+    // Binary64 add/sub.
+    push_ir_fn(mut out, "define ${link}double @__subdf3(double %a, double %b) #0", [
+        ("entry", ["%ub = bitcast double %b to i64", "%nb = xor i64 %ub, -9223372036854775808", "%fb = bitcast i64 %nb to double", "%r = tail call double @__adddf3(double %a, double %fb)", "ret double %r"]),
+    ])
+    push_ir_fn(mut out, "define ${link}double @__adddf3(double %a, double %b) #0", [
+        ("entry", ["%ua = bitcast double %a to i64", "%ub = bitcast double %b to i64", "%aa = and i64 %ua, 9223372036854775807", "%ab = and i64 %ub, 9223372036854775807", "%a_sp = icmp uge i64 %aa, 9218868437227405312", "%b_sp = icmp uge i64 %ab, 9218868437227405312", "%any_sp = or i1 %a_sp, %b_sp", "br i1 %any_sp, label %special, label %chk_zero"]),
+        ("special", ["%a_nan = icmp ugt i64 %aa, 9218868437227405312", "%b_nan = icmp ugt i64 %ab, 9218868437227405312", "%any_nan = or i1 %a_nan, %b_nan", "br i1 %any_nan, label %ret_nan, label %inf_chk"]),
+        ("inf_chk", ["%both_inf = and i1 %a_sp, %b_sp", "%diff_s = icmp ne i64 %ua, %ub", "%inf_sub = and i1 %both_inf, %diff_s", "br i1 %inf_sub, label %ret_nan, label %ret_inf"]),
+        ("ret_inf", ["%ir = select i1 %a_sp, double %a, double %b", "ret double %ir"]),
+        ("ret_nan", ["%nf = bitcast i64 9221120237041090560 to double", "ret double %nf"]),
+        ("chk_zero", ["%az = icmp eq i64 %aa, 0", "%bz = icmp eq i64 %ab, 0", "%any_z = or i1 %az, %bz", "br i1 %any_z, label %zero_case, label %order"]),
+        ("zero_case", ["%both_z = and i1 %az, %bz", "br i1 %both_z, label %both_zero, label %one_zero"]),
+        ("both_zero", ["%zs = and i64 %ua, %ub", "%zf = bitcast i64 %zs to double", "ret double %zf"]),
+        ("one_zero", ["%oz = select i1 %az, double %b, double %a", "ret double %oz"]),
+        ("order", ["%swap = icmp ult i64 %aa, %ab", "%u0 = select i1 %swap, i64 %ub, i64 %ua", "%u1 = select i1 %swap, i64 %ua, i64 %ub", "%s0 = and i64 %u0, -9223372036854775808", "%s1 = and i64 %u1, -9223372036854775808", "%er0_64 = lshr i64 %u0, 52", "%er0_t = trunc i64 %er0_64 to i32", "%er0m = and i32 %er0_t, 2047", "%er1_64 = lshr i64 %u1, 52", "%er1_t = trunc i64 %er1_64 to i32", "%er1m = and i32 %er1_t, 2047", "%m0r = and i64 %u0, 4503599627370495", "%m1r = and i64 %u1, 4503599627370495", "%z0 = icmp eq i32 %er0m, 0", "%z1 = icmp eq i32 %er1m, 0", "%e0_sub = sub i32 %er0m, 1023", "%exp0 = select i1 %z0, i32 -1022, i32 %e0_sub", "%e1_sub = sub i32 %er1m, 1023", "%exp1 = select i1 %z1, i32 -1022, i32 %e1_sub", "%imp0 = or i64 %m0r, 4503599627370496", "%imp1 = or i64 %m1r, 4503599627370496", "%sig0_53 = select i1 %z0, i64 %m0r, i64 %imp0", "%sig1_53 = select i1 %z1, i64 %m1r, i64 %imp1", "%sig0 = shl i64 %sig0_53, 3", "%sig1 = shl i64 %sig1_53, 3", "%diff = sub i32 %exp0, %exp1", "%far = icmp uge i32 %diff, 56", "br i1 %far, label %align_far, label %align_near"]),
+        ("align_far", ["br label %combine"]),
+        ("align_near", ["%zero_d = icmp eq i32 %diff, 0", "br i1 %zero_d, label %align_zero, label %align_sh"]),
+        ("align_zero", ["br label %combine"]),
+        ("align_sh", ["%d64 = zext i32 %diff to i64", "%al_hi = lshr i64 %sig1, %d64", "%al_inv = sub i64 64, %d64", "%al_lo = shl i64 %sig1, %al_inv", "%al_st = icmp ne i64 %al_lo, 0", "%al_sb = zext i1 %al_st to i64", "%al_val = or i64 %al_hi, %al_sb", "br label %combine"]),
+        ("combine", ["%b_al = phi i64 [ 1, %align_far ], [ %sig1, %align_zero ], [ %al_val, %align_sh ]", "%same = icmp eq i64 %s0, %s1", "br i1 %same, label %do_add, label %do_sub"]),
+        ("do_add", ["%sum_a = add i64 %sig0, %b_al", "br label %norm"]),
+        ("do_sub", ["%sum_s = sub i64 %sig0, %b_al", "%ex_z = icmp eq i64 %sum_s, 0", "br i1 %ex_z, label %ret_pz, label %norm"]),
+        ("ret_pz", ["ret double 0.0"]),
+        ("norm", ["%sum = phi i64 [ %sum_a, %do_add ], [ %sum_s, %do_sub ]", "%lz = call i64 @llvm.ctlz.i64(i64 %sum, i1 true)", "%gt55 = icmp ult i64 %lz, 8", "br i1 %gt55, label %shr1, label %shl_chk"]),
+        ("shr1", ["%st_r = and i64 %sum, 1", "%sr1 = lshr i64 %sum, 1", "%sr = or i64 %sr1, %st_r", "%ep1 = add i32 %exp0, 1", "%rp = tail call double @__blood_rv32_df_pack(i64 %s0, i32 %ep1, i64 %sr)", "ret double %rp"]),
+        ("shl_chk", ["%lsh = sub i64 %lz, 8", "%sl = shl i64 %sum, %lsh", "%lsh32 = trunc i64 %lsh to i32", "%em = sub i32 %exp0, %lsh32", "%rm = tail call double @__blood_rv32_df_pack(i64 %s0, i32 %em, i64 %sl)", "ret double %rm"]),
+    ])
+
+    // Binary64 mul via exact 128-bit product.
+    push_ir_fn(mut out, "define ${link}double @__muldf3(double %a, double %b) #0", [
+        ("entry", ["%ua = bitcast double %a to i64", "%ub = bitcast double %b to i64", "%x = xor i64 %ua, %ub", "%sign = and i64 %x, -9223372036854775808", "%aa = and i64 %ua, 9223372036854775807", "%ab = and i64 %ub, 9223372036854775807", "%a_sp = icmp uge i64 %aa, 9218868437227405312", "%b_sp = icmp uge i64 %ab, 9218868437227405312", "%any_sp = or i1 %a_sp, %b_sp", "br i1 %any_sp, label %special, label %chk_zero"]),
+        ("special", ["%a_nan = icmp ugt i64 %aa, 9218868437227405312", "%b_nan = icmp ugt i64 %ab, 9218868437227405312", "%az = icmp eq i64 %aa, 0", "%bz = icmp eq i64 %ab, 0", "%n0 = or i1 %a_nan, %b_nan", "%n1 = or i1 %az, %bz", "%bad = or i1 %n0, %n1", "br i1 %bad, label %ret_nan, label %ret_inf"]),
+        ("ret_nan", ["%nf = bitcast i64 9221120237041090560 to double", "ret double %nf"]),
+        ("ret_inf", ["%ib = or i64 %sign, 9218868437227405312", "%ifv = bitcast i64 %ib to double", "ret double %ifv"]),
+        ("chk_zero", ["%az2 = icmp eq i64 %aa, 0", "%bz2 = icmp eq i64 %ab, 0", "%any_z = or i1 %az2, %bz2", "br i1 %any_z, label %ret_z, label %unp_a"]),
+        ("ret_z", ["%zf = bitcast i64 %sign to double", "ret double %zf"]),
+        ("unp_a", ["%era64 = lshr i64 %aa, 52", "%era = trunc i64 %era64 to i32", "%ma = and i64 %aa, 4503599627370495", "%sub_a = icmp eq i32 %era, 0", "br i1 %sub_a, label %norm_a, label %std_a"]),
+        ("norm_a", ["%lza = call i64 @llvm.ctlz.i64(i64 %ma, i1 true)", "%sha = sub i64 %lza, 11", "%sa_n = shl i64 %ma, %sha", "%sha32 = trunc i64 %sha to i32", "%ea_n = sub i32 -1022, %sha32", "br label %unp_b"]),
+        ("std_a", ["%sa_s = or i64 %ma, 4503599627370496", "%ea_s = sub i32 %era, 1023", "br label %unp_b"]),
+        ("unp_b", ["%sa = phi i64 [ %sa_n, %norm_a ], [ %sa_s, %std_a ]", "%ea = phi i32 [ %ea_n, %norm_a ], [ %ea_s, %std_a ]", "%erb64 = lshr i64 %ab, 52", "%erb = trunc i64 %erb64 to i32", "%mb = and i64 %ab, 4503599627370495", "%sub_b = icmp eq i32 %erb, 0", "br i1 %sub_b, label %norm_b, label %std_b"]),
+        ("norm_b", ["%lzb = call i64 @llvm.ctlz.i64(i64 %mb, i1 true)", "%shb = sub i64 %lzb, 11", "%sb_n = shl i64 %mb, %shb", "%shb32 = trunc i64 %shb to i32", "%eb_n = sub i32 -1022, %shb32", "br label %mul_step"]),
+        ("std_b", ["%sb_s = or i64 %mb, 4503599627370496", "%eb_s = sub i32 %erb, 1023", "br label %mul_step"]),
+        ("mul_step", ["%sb = phi i64 [ %sb_n, %norm_b ], [ %sb_s, %std_b ]", "%eb = phi i32 [ %eb_n, %norm_b ], [ %eb_s, %std_b ]", "%sa128 = zext i64 %sa to i128", "%sb128 = zext i64 %sb to i128", "%p = mul nuw i128 %sa128, %sb128", "%e_sum = add i32 %ea, %eb", "%hi105 = lshr i128 %p, 105", "%has105 = icmp ne i128 %hi105, 0", "br i1 %has105, label %sh50, label %sh49"]),
+        ("sh50", ["%ph50 = lshr i128 %p, 50", "%pl50 = and i128 %p, 1125899906842623", "%st50 = icmp ne i128 %pl50, 0", "%sb50 = zext i1 %st50 to i128", "%p50 = or i128 %ph50, %sb50", "%s50 = trunc i128 %p50 to i64", "%e50 = add i32 %e_sum, 1", "%r50 = tail call double @__blood_rv32_df_pack(i64 %sign, i32 %e50, i64 %s50)", "ret double %r50"]),
+        ("sh49", ["%ph49 = lshr i128 %p, 49", "%pl49 = and i128 %p, 562949953421311", "%st49 = icmp ne i128 %pl49, 0", "%sb49 = zext i1 %st49 to i128", "%p49 = or i128 %ph49, %sb49", "%s49 = trunc i128 %p49 to i64", "%r49 = tail call double @__blood_rv32_df_pack(i64 %sign, i32 %e_sum, i64 %s49)", "ret double %r49"]),
+    ])
+
+    // Binary64 div via exact 128-bit `__udivmodti4`.
+    push_ir_fn(mut out, "define ${link}double @__divdf3(double %a, double %b) #0", [
+        ("entry", ["%rslot = alloca i128, align 8", "%ua = bitcast double %a to i64", "%ub = bitcast double %b to i64", "%x = xor i64 %ua, %ub", "%sign = and i64 %x, -9223372036854775808", "%aa = and i64 %ua, 9223372036854775807", "%ab = and i64 %ub, 9223372036854775807", "%a_nan = icmp ugt i64 %aa, 9218868437227405312", "%b_nan = icmp ugt i64 %ab, 9218868437227405312", "%any_nan = or i1 %a_nan, %b_nan", "br i1 %any_nan, label %ret_nan, label %chk_sp"]),
+        ("chk_sp", ["%a_inf = icmp eq i64 %aa, 9218868437227405312", "%b_inf = icmp eq i64 %ab, 9218868437227405312", "%az = icmp eq i64 %aa, 0", "%bz = icmp eq i64 %ab, 0", "%ii = and i1 %a_inf, %b_inf", "%zz = and i1 %az, %bz", "%bad = or i1 %ii, %zz", "br i1 %bad, label %ret_nan, label %chk_inf"]),
+        ("chk_inf", ["%mk_inf = or i1 %a_inf, %bz", "br i1 %mk_inf, label %ret_inf, label %chk_z"]),
+        ("chk_z", ["%mk_z = or i1 %az, %b_inf", "br i1 %mk_z, label %ret_z, label %unp_a"]),
+        ("ret_nan", ["%nf = bitcast i64 9221120237041090560 to double", "ret double %nf"]),
+        ("ret_inf", ["%ib = or i64 %sign, 9218868437227405312", "%ifv = bitcast i64 %ib to double", "ret double %ifv"]),
+        ("ret_z", ["%zf = bitcast i64 %sign to double", "ret double %zf"]),
+        ("unp_a", ["%era64 = lshr i64 %aa, 52", "%era = trunc i64 %era64 to i32", "%ma = and i64 %aa, 4503599627370495", "%sub_a = icmp eq i32 %era, 0", "br i1 %sub_a, label %norm_a, label %std_a"]),
+        ("norm_a", ["%lza = call i64 @llvm.ctlz.i64(i64 %ma, i1 true)", "%sha = sub i64 %lza, 11", "%sa_n = shl i64 %ma, %sha", "%sha32 = trunc i64 %sha to i32", "%ea_n = sub i32 -1022, %sha32", "br label %unp_b"]),
+        ("std_a", ["%sa_s = or i64 %ma, 4503599627370496", "%ea_s = sub i32 %era, 1023", "br label %unp_b"]),
+        ("unp_b", ["%sa = phi i64 [ %sa_n, %norm_a ], [ %sa_s, %std_a ]", "%ea = phi i32 [ %ea_n, %norm_a ], [ %ea_s, %std_a ]", "%erb64 = lshr i64 %ab, 52", "%erb = trunc i64 %erb64 to i32", "%mb = and i64 %ab, 4503599627370495", "%sub_b = icmp eq i32 %erb, 0", "br i1 %sub_b, label %norm_b, label %std_b"]),
+        ("norm_b", ["%lzb = call i64 @llvm.ctlz.i64(i64 %mb, i1 true)", "%shb = sub i64 %lzb, 11", "%sb_n = shl i64 %mb, %shb", "%shb32 = trunc i64 %shb to i32", "%eb_n = sub i32 -1022, %shb32", "br label %div_step"]),
+        ("std_b", ["%sb_s = or i64 %mb, 4503599627370496", "%eb_s = sub i32 %erb, 1023", "br label %div_step"]),
+        ("div_step", ["%sb = phi i64 [ %sb_n, %norm_b ], [ %sb_s, %std_b ]", "%eb = phi i32 [ %eb_n, %norm_b ], [ %eb_s, %std_b ]", "%lt = icmp ult i64 %sa, %sb", "%e_diff = sub i32 %ea, %eb", "%e_dec = zext i1 %lt to i32", "%ef = sub i32 %e_diff, %e_dec", "%sa128 = zext i64 %sa to i128", "%n56 = shl i128 %sa128, 56", "%n55 = shl i128 %sa128, 55", "%num = select i1 %lt, i128 %n56, i128 %n55", "%den = zext i64 %sb to i128", "%q = call i128 @__udivmodti4(i128 %num, i128 %den, ptr nonnull %rslot)", "%rem = load i128, ptr %rslot, align 8", "%st = icmp ne i128 %rem, 0", "%sb_bit = zext i1 %st to i128", "%q56 = or i128 %q, %sb_bit", "%sig56 = trunc i128 %q56 to i64", "%res = tail call double @__blood_rv32_df_pack(i64 %sign, i32 %ef, i64 %sig56)", "ret double %res"]),
+    ])
+
+    // Binary64 sqrt via 128-bit restoring integer square root.
+    push_ir_fn(mut out, "define ${link}double @sqrt(double %a) #0", [
+        ("entry", ["%u = bitcast double %a to i64", "%abs = and i64 %u, 9223372036854775807", "%z = icmp eq i64 %abs, 0", "br i1 %z, label %ret_a, label %chk_sp"]),
+        ("ret_a", ["ret double %a"]),
+        ("chk_sp", ["%nan = icmp ugt i64 %abs, 9218868437227405312", "br i1 %nan, label %ret_nan, label %chk_neg"]),
+        ("chk_neg", ["%neg = icmp slt i64 %u, 0", "br i1 %neg, label %ret_nan, label %chk_inf"]),
+        ("chk_inf", ["%inf = icmp eq i64 %u, 9218868437227405312", "br i1 %inf, label %ret_a, label %unp"]),
+        ("ret_nan", ["%nf = bitcast i64 9221120237041090560 to double", "ret double %nf"]),
+        ("unp", ["%er64 = lshr i64 %u, 52", "%er = trunc i64 %er64 to i32", "%m = and i64 %u, 4503599627370495", "%is_sub = icmp eq i32 %er, 0", "br i1 %is_sub, label %sub_u, label %std_u"]),
+        ("sub_u", ["%lz = call i64 @llvm.ctlz.i64(i64 %m, i1 true)", "%sh = sub i64 %lz, 11", "%sn = shl i64 %m, %sh", "%sh32 = trunc i64 %sh to i32", "%en = sub i32 -1022, %sh32", "br label %prep"]),
+        ("std_u", ["%ss = or i64 %m, 4503599627370496", "%es = sub i32 %er, 1023", "br label %prep"]),
+        ("prep", ["%sig = phi i64 [ %sn, %sub_u ], [ %ss, %std_u ]", "%exp = phi i32 [ %en, %sub_u ], [ %es, %std_u ]", "%odd = and i32 %exp, 1", "%is_odd = icmp ne i32 %odd, 0", "%ef = ashr i32 %exp, 1", "%sig128 = zext i64 %sig to i128", "%r59 = shl i128 %sig128, 59", "%r58 = shl i128 %sig128, 58", "%rad = select i1 %is_odd, i128 %r59, i128 %r58", "%b0 = shl i128 1, 110", "br label %loop"]),
+        ("loop", ["%rem = phi i128 [ %rad, %prep ], [ %rem1, %loop ]", "%root = phi i128 [ 0, %prep ], [ %root1, %loop ]", "%bit = phi i128 [ %b0, %prep ], [ %bit1, %loop ]", "%cand = add i128 %root, %bit", "%ge = icmp uge i128 %rem, %cand", "%subr = sub i128 %rem, %cand", "%rem1 = select i1 %ge, i128 %subr, i128 %rem", "%r_shr = lshr i128 %root, 1", "%r_add = add i128 %r_shr, %bit", "%root1 = select i1 %ge, i128 %r_add, i128 %r_shr", "%bit1 = lshr i128 %bit, 2", "%more = icmp ne i128 %bit1, 0", "br i1 %more, label %loop, label %done"]),
+        ("done", ["%st = icmp ne i128 %rem1, 0", "%sb = zext i1 %st to i128", "%r56 = or i128 %root1, %sb", "%sig56 = trunc i128 %r56 to i64", "%res = tail call double @__blood_rv32_df_pack(i64 0, i32 %ef, i64 %sig56)", "ret double %res"]),
+    ])
+
+    // Binary64 comparisons.
+    push_ir_fn(mut out, "define private i32 @__blood_rv32_cmpdf(double %a, double %b, i32 %nan_ret) #0", [
+        ("entry", ["%ua = bitcast double %a to i64", "%ub = bitcast double %b to i64", "%aa = and i64 %ua, 9223372036854775807", "%ab = and i64 %ub, 9223372036854775807", "%an = icmp ugt i64 %aa, 9218868437227405312", "%bn = icmp ugt i64 %ab, 9218868437227405312", "%uno = or i1 %an, %bn", "br i1 %uno, label %ret_nan, label %chk_eq"]),
+        ("ret_nan", ["ret i32 %nan_ret"]),
+        ("chk_eq", ["%both_z = or i64 %aa, %ab", "%bz = icmp eq i64 %both_z, 0", "%same = icmp eq i64 %ua, %ub", "%eq = or i1 %bz, %same", "br i1 %eq, label %ret_eq, label %ord"]),
+        ("ret_eq", ["ret i32 0"]),
+        ("ord", ["%sa = icmp slt i64 %ua, 0", "%sb = icmp slt i64 %ub, 0", "%na = sub i64 0, %aa", "%nb = sub i64 0, %ab", "%oa = select i1 %sa, i64 %na, i64 %aa", "%ob = select i1 %sb, i64 %nb, i64 %ab", "%lt = icmp slt i64 %oa, %ob", "%res = select i1 %lt, i32 -1, i32 1", "ret i32 %res"]),
+    ])
+    for name in ["__eqdf2", "__nedf2", "__ltdf2", "__ledf2"] {
+        push_ir_fn(mut out, "define ${link}i32 @${name}(double %a, double %b) #0", [
+            ("entry", ["%r = tail call i32 @__blood_rv32_cmpdf(double %a, double %b, i32 1)", "ret i32 %r"]),
+        ])
+    }
+    for name in ["__gtdf2", "__gedf2"] {
+        push_ir_fn(mut out, "define ${link}i32 @${name}(double %a, double %b) #0", [
+            ("entry", ["%r = tail call i32 @__blood_rv32_cmpdf(double %a, double %b, i32 -1)", "ret i32 %r"]),
+        ])
+    }
+    push_ir_fn(mut out, "define ${link}i32 @__unorddf2(double %a, double %b) #0", [
+        ("entry", ["%ua = bitcast double %a to i64", "%ub = bitcast double %b to i64", "%aa = and i64 %ua, 9223372036854775807", "%ab = and i64 %ub, 9223372036854775807", "%an = icmp ugt i64 %aa, 9218868437227405312", "%bn = icmp ugt i64 %ab, 9218868437227405312", "%uno = or i1 %an, %bn", "%r = zext i1 %uno to i32", "ret i32 %r"]),
+    ])
+
+    // Binary64 <-> integer conversions.
+    push_ir_fn(mut out, "define ${link}double @__floatunsidf(i32 %a) #0", [
+        ("entry", ["%z = icmp eq i32 %a, 0", "br i1 %z, label %ret_z, label %conv"]),
+        ("ret_z", ["ret double 0.0"]),
+        ("conv", ["%lz = call i32 @llvm.ctlz.i32(i32 %a, i1 true)", "%exp = sub i32 31, %lz", "%a64 = zext i32 %a to i64", "%lsh = add i32 %lz, 24", "%lsh64 = zext i32 %lsh to i64", "%sig56 = shl i64 %a64, %lsh64", "%res = tail call double @__blood_rv32_df_pack(i64 0, i32 %exp, i64 %sig56)", "ret double %res"]),
+    ])
+    push_ir_fn(mut out, "define ${link}double @__floatsidf(i32 %a) #0", [
+        ("entry", ["%neg = icmp slt i32 %a, 0", "%na = sub i32 0, %a", "%ua = select i1 %neg, i32 %na, i32 %a", "%f = call double @__floatunsidf(i32 %ua)", "%fb = bitcast double %f to i64", "%sb = select i1 %neg, i64 -9223372036854775808, i64 0", "%rb = or i64 %fb, %sb", "%res = bitcast i64 %rb to double", "ret double %res"]),
+    ])
+    push_ir_fn(mut out, "define ${link}double @__floatundidf(i64 %a) #0", [
+        ("entry", ["%z = icmp eq i64 %a, 0", "br i1 %z, label %ret_z, label %conv"]),
+        ("ret_z", ["ret double 0.0"]),
+        ("conv", ["%lz = call i64 @llvm.ctlz.i64(i64 %a, i1 true)", "%exp64 = sub i64 63, %lz", "%exp = trunc i64 %exp64 to i32", "%big = icmp ult i64 %lz, 8", "br i1 %big, label %shr_c, label %shl_c"]),
+        ("shr_c", ["%rsh = sub i64 8, %lz", "%hi = lshr i64 %a, %rsh", "%inv = sub i64 64, %rsh", "%lo = shl i64 %a, %inv", "%st = icmp ne i64 %lo, 0", "%sb = zext i1 %st to i64", "%s56 = or i64 %hi, %sb", "%r0 = tail call double @__blood_rv32_df_pack(i64 0, i32 %exp, i64 %s56)", "ret double %r0"]),
+        ("shl_c", ["%lsh = sub i64 %lz, 8", "%s56l = shl i64 %a, %lsh", "%r1 = tail call double @__blood_rv32_df_pack(i64 0, i32 %exp, i64 %s56l)", "ret double %r1"]),
+    ])
+    push_ir_fn(mut out, "define ${link}double @__floatdidf(i64 %a) #0", [
+        ("entry", ["%neg = icmp slt i64 %a, 0", "%na = sub i64 0, %a", "%ua = select i1 %neg, i64 %na, i64 %a", "%f = call double @__floatundidf(i64 %ua)", "%fb = bitcast double %f to i64", "%sb = select i1 %neg, i64 -9223372036854775808, i64 0", "%rb = or i64 %fb, %sb", "%res = bitcast i64 %rb to double", "ret double %res"]),
+    ])
+    push_ir_fn(mut out, "define ${link}i32 @__fixunsdfsi(double %a) #0", [
+        ("entry", ["%u = bitcast double %a to i64", "%neg = icmp slt i64 %u, 0", "br i1 %neg, label %ret_z, label %pos"]),
+        ("pos", ["%er64 = lshr i64 %u, 52", "%er = trunc i64 %er64 to i32", "%exp = sub i32 %er, 1023", "%lt0 = icmp slt i32 %exp, 0", "br i1 %lt0, label %ret_z, label %chk_hi"]),
+        ("chk_hi", ["%ge32 = icmp sge i32 %exp, 32", "br i1 %ge32, label %ret_max, label %go"]),
+        ("go", ["%m = and i64 %u, 4503599627370495", "%sig = or i64 %m, 4503599627370496", "%rs = sub i32 52, %exp", "%rs64 = zext i32 %rs to i64", "%v64 = lshr i64 %sig, %rs64", "%v = trunc i64 %v64 to i32", "ret i32 %v"]),
+        ("ret_z", ["ret i32 0"]),
+        ("ret_max", ["ret i32 -1"]),
+    ])
+    push_ir_fn(mut out, "define ${link}i32 @__fixdfsi(double %a) #0", [
+        ("entry", ["%u = bitcast double %a to i64", "%neg = icmp slt i64 %u, 0", "%abs = and i64 %u, 9223372036854775807", "%er64 = lshr i64 %abs, 52", "%er = trunc i64 %er64 to i32", "%exp = sub i32 %er, 1023", "%lt0 = icmp slt i32 %exp, 0", "br i1 %lt0, label %ret_z, label %chk_hi"]),
+        ("chk_hi", ["%ge31 = icmp sge i32 %exp, 31", "br i1 %ge31, label %ovf, label %go"]),
+        ("ovf", ["%ov = select i1 %neg, i32 -2147483648, i32 2147483647", "ret i32 %ov"]),
+        ("go", ["%m = and i64 %abs, 4503599627370495", "%sig = or i64 %m, 4503599627370496", "%rs = sub i32 52, %exp", "%rs64 = zext i32 %rs to i64", "%v64 = lshr i64 %sig, %rs64", "%v = trunc i64 %v64 to i32", "%nv = sub i32 0, %v", "%res = select i1 %neg, i32 %nv, i32 %v", "ret i32 %res"]),
+        ("ret_z", ["ret i32 0"]),
+    ])
+    push_ir_fn(mut out, "define ${link}i64 @__fixunsdfdi(double %a) #0", [
+        ("entry", ["%u = bitcast double %a to i64", "%neg = icmp slt i64 %u, 0", "br i1 %neg, label %ret_z, label %pos"]),
+        ("pos", ["%er64 = lshr i64 %u, 52", "%er = trunc i64 %er64 to i32", "%exp = sub i32 %er, 1023", "%lt0 = icmp slt i32 %exp, 0", "br i1 %lt0, label %ret_z, label %chk_hi"]),
+        ("chk_hi", ["%ge64 = icmp sge i32 %exp, 64", "br i1 %ge64, label %ret_max, label %go"]),
+        ("go", ["%m = and i64 %u, 4503599627370495", "%sig = or i64 %m, 4503599627370496", "%big = icmp sgt i32 %exp, 52", "br i1 %big, label %shl_b, label %shr_b"]),
+        ("shl_b", ["%ls = sub i32 %exp, 52", "%ls64 = zext i32 %ls to i64", "%rl = shl i64 %sig, %ls64", "ret i64 %rl"]),
+        ("shr_b", ["%rs = sub i32 52, %exp", "%rs64 = zext i32 %rs to i64", "%rr = lshr i64 %sig, %rs64", "ret i64 %rr"]),
+        ("ret_z", ["ret i64 0"]),
+        ("ret_max", ["ret i64 -1"]),
+    ])
+    push_ir_fn(mut out, "define ${link}i64 @__fixdfdi(double %a) #0", [
+        ("entry", ["%u = bitcast double %a to i64", "%neg = icmp slt i64 %u, 0", "%abs = and i64 %u, 9223372036854775807", "%er64 = lshr i64 %abs, 52", "%er = trunc i64 %er64 to i32", "%exp = sub i32 %er, 1023", "%lt0 = icmp slt i32 %exp, 0", "br i1 %lt0, label %ret_z, label %chk_hi"]),
+        ("chk_hi", ["%ge63 = icmp sge i32 %exp, 63", "br i1 %ge63, label %ovf, label %go"]),
+        ("ovf", ["%ov = select i1 %neg, i64 -9223372036854775808, i64 9223372036854775807", "ret i64 %ov"]),
+        ("go", ["%m = and i64 %abs, 4503599627370495", "%sig = or i64 %m, 4503599627370496", "%big = icmp sgt i32 %exp, 52", "br i1 %big, label %shl_b, label %shr_b"]),
+        ("shl_b", ["%ls = sub i32 %exp, 52", "%ls64 = zext i32 %ls to i64", "%vl = shl i64 %sig, %ls64", "br label %apply_s"]),
+        ("shr_b", ["%rs = sub i32 52, %exp", "%rs64 = zext i32 %rs to i64", "%vr = lshr i64 %sig, %rs64", "br label %apply_s"]),
+        ("apply_s", ["%v = phi i64 [ %vl, %shl_b ], [ %vr, %shr_b ]", "%nv = sub i64 0, %v", "%res = select i1 %neg, i64 %nv, i64 %v", "ret i64 %res"]),
+        ("ret_z", ["ret i64 0"]),
+    ])
+}
+
+/// Binary32 <-> binary64 exact widening and round-to-nearest-even narrowing.
+priv fn push_rv32_fp_cross_builtins(mut out: str, link: str) {
+    push_ir_fn(mut out, "define ${link}double @__extendsfdf2(float %a) #0", [
+        ("entry", ["%u = bitcast float %a to i32", "%s32 = and i32 %u, -2147483648", "%s64_0 = zext i32 %s32 to i64", "%sign = shl i64 %s64_0, 32", "%abs = and i32 %u, 2147483647", "%exp = lshr i32 %abs, 23", "%mant = and i32 %abs, 8388607", "%is_z = icmp eq i32 %exp, 0", "br i1 %is_z, label %exp_zero, label %chk_sp"]),
+        ("exp_zero", ["%mz = icmp eq i32 %mant, 0", "br i1 %mz, label %ret_z, label %subnorm"]),
+        ("ret_z", ["%zf = bitcast i64 %sign to double", "ret double %zf"]),
+        ("subnorm", ["%lz = call i32 @llvm.ctlz.i32(i32 %mant, i1 true)", "%sh = sub i32 %lz, 8", "%m_norm = shl i32 %mant, %sh", "%m_clr = and i32 %m_norm, 8388607", "%m64 = zext i32 %m_clr to i64", "%dm = shl i64 %m64, 29", "%de32 = sub i32 897, %sh", "%de64 = zext i32 %de32 to i64", "%des = shl i64 %de64, 52", "%b0 = or i64 %sign, %des", "%bits = or i64 %b0, %dm", "%df = bitcast i64 %bits to double", "ret double %df"]),
+        ("chk_sp", ["%is_sp = icmp eq i32 %exp, 255", "br i1 %is_sp, label %sp, label %norm"]),
+        ("sp", ["%is_inf = icmp eq i32 %mant, 0", "%m64_s = zext i32 %mant to i64", "%dm_s = shl i64 %m64_s, 29", "%nan_b = or i64 %dm_s, 9221120237041090560", "%sp_b = select i1 %is_inf, i64 9218868437227405312, i64 %nan_b", "%bits_s = or i64 %sign, %sp_b", "%df_s = bitcast i64 %bits_s to double", "ret double %df_s"]),
+        ("norm", ["%de_n = add i32 %exp, 896", "%de64_n = zext i32 %de_n to i64", "%des_n = shl i64 %de64_n, 52", "%m64_n = zext i32 %mant to i64", "%dm_n = shl i64 %m64_n, 29", "%b0_n = or i64 %sign, %des_n", "%bits_n = or i64 %b0_n, %dm_n", "%df_n = bitcast i64 %bits_n to double", "ret double %df_n"]),
+    ])
+    push_ir_fn(mut out, "define ${link}float @__truncdfsf2(double %a) #0", [
+        ("entry", ["%u = bitcast double %a to i64", "%s64 = lshr i64 %u, 32", "%s32 = trunc i64 %s64 to i32", "%sign = and i32 %s32, -2147483648", "%abs = and i64 %u, 9223372036854775807", "%er64 = lshr i64 %abs, 52", "%er = trunc i64 %er64 to i32", "%mant = and i64 %abs, 4503599627370495", "%is_sp = icmp eq i32 %er, 2047", "br i1 %is_sp, label %sp, label %chk_z"]),
+        ("sp", ["%is_inf = icmp eq i64 %mant, 0", "%p64 = lshr i64 %mant, 29", "%p32 = trunc i64 %p64 to i32", "%nan_v = or i32 %p32, 2143289344", "%sp_v = select i1 %is_inf, i32 2139095040, i32 %nan_v", "%rb = or i32 %sign, %sp_v", "%rf = bitcast i32 %rb to float", "ret float %rf"]),
+        ("chk_z", ["%is_z = icmp eq i64 %abs, 0", "br i1 %is_z, label %ret_z, label %fin"]),
+        ("ret_z", ["%zf = bitcast i32 %sign to float", "ret float %zf"]),
+        ("fin", ["%is_sub = icmp eq i32 %er, 0", "br i1 %is_sub, label %ret_z, label %norm"]),
+        ("norm", ["%exp = sub i32 %er, 1023", "%sig53 = or i64 %mant, 4503599627370496", "%hi = lshr i64 %sig53, 26", "%lo = and i64 %sig53, 67108863", "%st = icmp ne i64 %lo, 0", "%sb = zext i1 %st to i64", "%s64_27 = or i64 %hi, %sb", "%sig27 = trunc i64 %s64_27 to i32", "%res = tail call float @__blood_rv32_sf_pack(i32 %sign, i32 %exp, i32 %sig27)", "ret float %res"]),
+    ])
+}
+
+/// Pure bit-op IEEE-754 `trunc`/`floor`/`ceil`/`round` for binary32 and binary64.
+priv fn push_rv32_fp_round_builtins(mut out: str, link: str) {
+    // f32 trunc/floor/ceil/round
+    push_ir_fn(mut out, "define ${link}float @truncf(float %a) #0", [
+        ("entry", ["%u = bitcast float %a to i32", "%abs = and i32 %u, 2147483647", "%er = lshr i32 %abs, 23", "%exp = sub i32 %er, 127", "%big = icmp sge i32 %exp, 23", "br i1 %big, label %ret_a, label %chk_sm"]),
+        ("ret_a", ["ret float %a"]),
+        ("chk_sm", ["%sm = icmp slt i32 %exp, 0", "br i1 %sm, label %ret_z, label %mask"]),
+        ("ret_z", ["%s = and i32 %u, -2147483648", "%zf = bitcast i32 %s to float", "ret float %zf"]),
+        ("mask", ["%fb = sub i32 23, %exp", "%m0 = shl i32 1, %fb", "%m1 = sub i32 %m0, 1", "%nm = xor i32 %m1, -1", "%rb = and i32 %u, %nm", "%rf = bitcast i32 %rb to float", "ret float %rf"]),
+    ])
+    push_ir_fn(mut out, "define ${link}float @floorf(float %a) #0", [
+        ("entry", ["%u = bitcast float %a to i32", "%abs = and i32 %u, 2147483647", "%er = lshr i32 %abs, 23", "%exp = sub i32 %er, 127", "%big = icmp sge i32 %exp, 23", "br i1 %big, label %ret_a, label %chk_sm"]),
+        ("ret_a", ["ret float %a"]),
+        ("chk_sm", ["%sm = icmp slt i32 %exp, 0", "br i1 %sm, label %small, label %mask"]),
+        ("small", ["%neg = icmp slt i32 %u, 0", "%nz = icmp ne i32 %abs, 0", "%m1 = and i1 %neg, %nz", "%s_only = and i32 %u, -2147483648", "%rb_z = select i1 %m1, i32 -1082130432, i32 %s_only", "%rf_s = bitcast i32 %rb_z to float", "ret float %rf_s"]),
+        ("mask", ["%fb = sub i32 23, %exp", "%ulp = shl i32 1, %fb", "%fmask = sub i32 %ulp, 1", "%frac = and i32 %u, %fmask", "%has_f = icmp ne i32 %frac, 0", "%neg_m = icmp slt i32 %u, 0", "%add_u = and i1 %has_f, %neg_m", "%nm = xor i32 %fmask, -1", "%base = and i32 %u, %nm", "%inc = add i32 %base, %ulp", "%rb = select i1 %add_u, i32 %inc, i32 %base", "%rf = bitcast i32 %rb to float", "ret float %rf"]),
+    ])
+    push_ir_fn(mut out, "define ${link}float @ceilf(float %a) #0", [
+        ("entry", ["%u = bitcast float %a to i32", "%nu = xor i32 %u, -2147483648", "%na = bitcast i32 %nu to float", "%fl = call float @floorf(float %na)", "%fu = bitcast float %fl to i32", "%ru = xor i32 %fu, -2147483648", "%res = bitcast i32 %ru to float", "ret float %res"]),
+    ])
+    push_ir_fn(mut out, "define ${link}float @roundf(float %a) #0", [
+        ("entry", ["%u = bitcast float %a to i32", "%abs = and i32 %u, 2147483647", "%er = lshr i32 %abs, 23", "%exp = sub i32 %er, 127", "%big = icmp sge i32 %exp, 23", "br i1 %big, label %ret_a, label %chk_sm"]),
+        ("ret_a", ["ret float %a"]),
+        ("chk_sm", ["%sm = icmp slt i32 %exp, 0", "br i1 %sm, label %small, label %mask"]),
+        ("small", ["%sign = and i32 %u, -2147483648", "%ge_half = icmp uge i32 %abs, 1056964608", "%mag = select i1 %ge_half, i32 1065353216, i32 0", "%rb_s = or i32 %sign, %mag", "%rf_s = bitcast i32 %rb_s to float", "ret float %rf_s"]),
+        ("mask", ["%fb = sub i32 23, %exp", "%fbm1 = sub i32 %fb, 1", "%half = shl i32 1, %fbm1", "%ulp = shl i32 1, %fb", "%fmask = sub i32 %ulp, 1", "%nm = xor i32 %fmask, -1", "%added = add i32 %u, %half", "%rb = and i32 %added, %nm", "%rf = bitcast i32 %rb to float", "ret float %rf"]),
+    ])
+
+    // f64 trunc/floor/ceil/round
+    push_ir_fn(mut out, "define ${link}double @trunc(double %a) #0", [
+        ("entry", ["%u = bitcast double %a to i64", "%abs = and i64 %u, 9223372036854775807", "%er64 = lshr i64 %abs, 52", "%er = trunc i64 %er64 to i32", "%exp = sub i32 %er, 1023", "%big = icmp sge i32 %exp, 52", "br i1 %big, label %ret_a, label %chk_sm"]),
+        ("ret_a", ["ret double %a"]),
+        ("chk_sm", ["%sm = icmp slt i32 %exp, 0", "br i1 %sm, label %ret_z, label %mask"]),
+        ("ret_z", ["%s = and i64 %u, -9223372036854775808", "%zf = bitcast i64 %s to double", "ret double %zf"]),
+        ("mask", ["%fb32 = sub i32 52, %exp", "%fb = zext i32 %fb32 to i64", "%m0 = shl i64 1, %fb", "%m1 = sub i64 %m0, 1", "%nm = xor i64 %m1, -1", "%rb = and i64 %u, %nm", "%rf = bitcast i64 %rb to double", "ret double %rf"]),
+    ])
+    push_ir_fn(mut out, "define ${link}double @floor(double %a) #0", [
+        ("entry", ["%u = bitcast double %a to i64", "%abs = and i64 %u, 9223372036854775807", "%er64 = lshr i64 %abs, 52", "%er = trunc i64 %er64 to i32", "%exp = sub i32 %er, 1023", "%big = icmp sge i32 %exp, 52", "br i1 %big, label %ret_a, label %chk_sm"]),
+        ("ret_a", ["ret double %a"]),
+        ("chk_sm", ["%sm = icmp slt i32 %exp, 0", "br i1 %sm, label %small, label %mask"]),
+        ("small", ["%neg = icmp slt i64 %u, 0", "%nz = icmp ne i64 %abs, 0", "%m1 = and i1 %neg, %nz", "%s_only = and i64 %u, -9223372036854775808", "%rb_z = select i1 %m1, i64 -4616189618054758400, i64 %s_only", "%rf_s = bitcast i64 %rb_z to double", "ret double %rf_s"]),
+        ("mask", ["%fb32 = sub i32 52, %exp", "%fb = zext i32 %fb32 to i64", "%ulp = shl i64 1, %fb", "%fmask = sub i64 %ulp, 1", "%frac = and i64 %u, %fmask", "%has_f = icmp ne i64 %frac, 0", "%neg_m = icmp slt i64 %u, 0", "%add_u = and i1 %has_f, %neg_m", "%nm = xor i64 %fmask, -1", "%base = and i64 %u, %nm", "%inc = add i64 %base, %ulp", "%rb = select i1 %add_u, i64 %inc, i64 %base", "%rf = bitcast i64 %rb to double", "ret double %rf"]),
+    ])
+    push_ir_fn(mut out, "define ${link}double @ceil(double %a) #0", [
+        ("entry", ["%u = bitcast double %a to i64", "%nu = xor i64 %u, -9223372036854775808", "%na = bitcast i64 %nu to double", "%fl = call double @floor(double %na)", "%fu = bitcast double %fl to i64", "%ru = xor i64 %fu, -9223372036854775808", "%res = bitcast i64 %ru to double", "ret double %res"]),
+    ])
+    push_ir_fn(mut out, "define ${link}double @round(double %a) #0", [
+        ("entry", ["%u = bitcast double %a to i64", "%abs = and i64 %u, 9223372036854775807", "%er64 = lshr i64 %abs, 52", "%er = trunc i64 %er64 to i32", "%exp = sub i32 %er, 1023", "%big = icmp sge i32 %exp, 52", "br i1 %big, label %ret_a, label %chk_sm"]),
+        ("ret_a", ["ret double %a"]),
+        ("chk_sm", ["%sm = icmp slt i32 %exp, 0", "br i1 %sm, label %small, label %mask"]),
+        ("small", ["%sign = and i64 %u, -9223372036854775808", "%ge_half = icmp uge i64 %abs, 4602678819172646912", "%mag = select i1 %ge_half, i64 4607182418800017408, i64 0", "%rb_s = or i64 %sign, %mag", "%rf_s = bitcast i64 %rb_s to double", "ret double %rf_s"]),
+        ("mask", ["%fb32 = sub i32 52, %exp", "%fb = zext i32 %fb32 to i64", "%fbm1 = sub i64 %fb, 1", "%half = shl i64 1, %fbm1", "%ulp = shl i64 1, %fb", "%fmask = sub i64 %ulp, 1", "%nm = xor i64 %fmask, -1", "%added = add i64 %u, %half", "%rb = and i64 %added, %nm", "%rf = bitcast i64 %rb to double", "ret double %rf"]),
+    ])
+}

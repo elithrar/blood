@@ -1,0 +1,148 @@
+/// Bare-metal 32-bit RISC-V (`riscv32imac-unknown-none-elf` and `riscv32imafc-unknown-none-elf`)
+/// runtime emitter over `compiler/llvm/runtime/freestanding.blood`.
+///
+/// Supplies:
+/// - A linker-symbol RAM heap page source (`@__blood_heap_start` .. `@__blood_heap_end`).
+/// - A `weak` `_start` entry in `.text.init` (in `RtMode.Program` only, never in `RtMode.Library`
+///   / `--emit staticlib`) that initializes `gp`, `sp`, and `tp`, copies `.data`/`.tdata` from LMA
+///   to VMA when they differ (flash-to-RAM boot), zeroes `.tbss`/`.bss`, enables the hardware FPU
+///   (`mstatus.FS = Initial` + `fscsr zero`) on `Riscv32Imafc`, calls `main(0, null)`, and hands
+///   the return code to `weak @__blood_bare_metal_exit(i32)`.
+/// - Standalone `weak hidden` RV32 compiler-rt builtins (`push_riscv32_builtins`) so standalone
+///   `ld.lld` links need zero external `libgcc.a` / `libm.a` / `libc.a`.
+namespace compiler;
+
+/// Bare-metal 32-bit RISC-V runtime emission seam for `RtInput`.
+pub trait Riscv32RtEmit {
+    /// Emit the self-contained bare-metal RV32 shared runtime IR (`rt.ll`).
+    fn emit_riscv32_rt_ir(rt: Self) -> str fails { BodyGap }
+}
+
+impl Riscv32RtEmit for RtInput {
+    fn emit_riscv32_rt_ir(rt: RtInput) -> str fails { BodyGap } {
+        riscv32_rt_ir(rt)?
+    }
+}
+
+priv fn riscv32_rt_ir(rt: RtInput) -> str fails { BodyGap } {
+    if rt.mode is RtMode.Shared {
+        fail BodyGap { reason: "shared runtime is supplied by the host" }
+    }
+    let target = match target_from_name_or_triple(rt.target.trim()) {
+        .Some(parsed) if target_is_riscv32(parsed.target) => parsed.target
+        _ => fail BodyGap { reason: "bare-metal RISC-V runtime requires riscv32imac or riscv32imafc, got ${rt.target}" }
+    }
+    let extra_ir = ""
+    let extra_attrs = ""
+    push_riscv32_exit_hook(mut extra_ir)
+    if rt.mode is RtMode.Program {
+        push_riscv32_start(mut extra_ir, target)
+        extra_attrs.push("attributes #2 = { naked noreturn nounwind \"no-builtins\" }\n")
+    }
+    push_riscv32_builtins(mut extra_ir)
+    freestanding_rt_ir(rt, target, riscv32_ram_page_source(), extra_ir, extra_attrs)?
+}
+
+/// Bare-metal RAM heap page source bounded by linker symbols `@__blood_heap_start` and
+/// `@__blood_heap_end`. The segregated-fit allocator in `freestanding.blood` grows up to
+/// `@__blood_heap_end` and returns `null` (triggering OOM) once exhausted.
+priv fn riscv32_ram_page_source() -> FreestandingPageSource {
+    FreestandingPageSource {
+        intrinsics: [],
+        global_decls: "@__blood_heap_start = external hidden global i8\n@__blood_heap_end = external hidden global i8\n",
+        heap_base_sym: "@__blood_heap_start",
+        grow_to_blocks: [
+            ("entry", ["%hi = icmp ugt i64 %end64, 4294967280", "br i1 %hi, label %fail, label %chk"]),
+            ("chk", ["%he32 = ptrtoint ptr @__blood_heap_end to i32", "%he64 = zext i32 %he32 to i64", "%fits = icmp ule i64 %end64, %he64", "br i1 %fits, label %ok, label %fail"]),
+            ("ok", ["ret i1 true"]),
+            ("fail", ["ret i1 false"]),
+        ],
+    }
+}
+
+/// Default weak bare-metal exit hook: halts the core in a `wfi` loop. Board HALs, RTOS shims, or
+/// emulator harnesses (e.g. QEMU SiFive Test Finisher) may define a strong `@__blood_bare_metal_exit`
+/// to power off or reset cleanly.
+priv fn push_riscv32_exit_hook(mut out: str) {
+    out.push("define weak void @__blood_bare_metal_exit(i32 %code) noreturn #0 {\nentry:\n  br label %halt\nhalt:\n  call void asm sideeffect \"wfi\", \"\"()\n  br label %halt\n}\n\n")
+}
+
+/// Weak bare-metal `_start` entry placed in `.text.init` for `RtMode.Program` executables.
+///
+/// Linker script contract (supplied by Blood's default `virt` script or `--linker-script PATH`):
+/// - `__global_pointer$` (optional GP relaxation base)
+/// - `__stack_top` (initial 16-byte aligned stack pointer)
+/// - `__tdata_start`, `__tdata_end`, `__tdata_load` (TLS initialized data VMA & LMA)
+/// - `__tbss_start`, `__tbss_end` (TLS zero-initialized data)
+/// - `__data_start`, `__data_end`, `__data_load` (`.data` VMA & LMA)
+/// - `__bss_start`, `__bss_end` (`.bss` zero-initialized data)
+/// - `__blood_heap_start`, `__blood_heap_end` (heap region for the freestanding allocator)
+priv fn push_riscv32_start(mut out: str, target: LlvmTarget) {
+    let fpu_init = if target_profile(target).has_hard_float_f32() {
+        "  li t0, 0x2000\\0A  csrs mstatus, t0\\0A  fscsr zero\\0A"
+    } else {
+        ""
+    }
+    out.push("declare i32 @main(i32, ptr)\n")
+    out.push("define weak void @_start() #2 section \".text.init\" {\nentry:\n")
+    out.push("  call void asm sideeffect \"")
+    out.push(".option push\\0A")
+    out.push(".option norelax\\0A")
+    out.push("  la gp, __global_pointer$$$$\\0A")
+    out.push(".option pop\\0A")
+    out.push("  la sp, __stack_top\\0A")
+    out.push("  la tp, __tdata_start\\0A")
+    // Copy .data from LMA to VMA if they differ (flash -> RAM boot)
+    out.push("  la t0, __data_start\\0A")
+    out.push("  la t1, __data_end\\0A")
+    out.push("  la t2, __data_load\\0A")
+    out.push("  beq t0, t2, 2f\\0A")
+    out.push("1:\\0A")
+    out.push("  bgeu t0, t1, 2f\\0A")
+    out.push("  lbu t3, 0(t2)\\0A")
+    out.push("  sb t3, 0(t0)\\0A")
+    out.push("  addi t0, t0, 1\\0A")
+    out.push("  addi t2, t2, 1\\0A")
+    out.push("  j 1b\\0A")
+    out.push("2:\\0A")
+    // Copy .tdata from LMA to VMA if they differ
+    out.push("  la t0, __tdata_start\\0A")
+    out.push("  la t1, __tdata_end\\0A")
+    out.push("  la t2, __tdata_load\\0A")
+    out.push("  beq t0, t2, 4f\\0A")
+    out.push("3:\\0A")
+    out.push("  bgeu t0, t1, 4f\\0A")
+    out.push("  lbu t3, 0(t2)\\0A")
+    out.push("  sb t3, 0(t0)\\0A")
+    out.push("  addi t0, t0, 1\\0A")
+    out.push("  addi t2, t2, 1\\0A")
+    out.push("  j 3b\\0A")
+    out.push("4:\\0A")
+    // Zero .tbss
+    out.push("  la t0, __tbss_start\\0A")
+    out.push("  la t1, __tbss_end\\0A")
+    out.push("5:\\0A")
+    out.push("  bgeu t0, t1, 6f\\0A")
+    out.push("  sb zero, 0(t0)\\0A")
+    out.push("  addi t0, t0, 1\\0A")
+    out.push("  j 5b\\0A")
+    out.push("6:\\0A")
+    // Zero .bss
+    out.push("  la t0, __bss_start\\0A")
+    out.push("  la t1, __bss_end\\0A")
+    out.push("7:\\0A")
+    out.push("  bgeu t0, t1, 8f\\0A")
+    out.push("  sb zero, 0(t0)\\0A")
+    out.push("  addi t0, t0, 1\\0A")
+    out.push("  j 7b\\0A")
+    out.push("8:\\0A")
+    out.push(fpu_init)
+    out.push("  li a0, 0\\0A")
+    out.push("  li a1, 0\\0A")
+    out.push("  call main\\0A")
+    out.push("  call __blood_bare_metal_exit\\0A")
+    out.push("9:\\0A")
+    out.push("  wfi\\0A")
+    out.push("  j 9b\\0A")
+    out.push("\", \"\"()\n  unreachable\n}\n\n")
+}

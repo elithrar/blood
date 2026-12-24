@@ -826,6 +826,7 @@ pub fn simd_isa_for(target: LlvmTarget, cc_flags: [str]) -> SimdIsa {
         LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android | LlvmTarget.Aarch64Windows => simd_isa_arm(cc_flags, ArmBaseline.Generic)
         LlvmTarget.X86_64Linux | LlvmTarget.X86_64MacOs | LlvmTarget.X86_64Windows => simd_isa_x86(cc_flags)
         LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32Wasi => simd_isa_wasm(cc_flags)
+        LlvmTarget.Riscv32Imac | LlvmTarget.Riscv32Imafc => SimdIsa.Generic
         _ => SimdIsa.Generic,
     }
 }

@@ -1,13 +1,13 @@
 /// Closed target identity and declarative runtime contract over `TARGET_PROFILES`.
 ///
-/// While `LlvmTarget` indexes the 18 machine-layout rows of `TARGET_PROFILES` and `ParsedTarget`
-/// pairs one with a `ParsedEnv`, `TargetId` enumerates the 20 supported `(LlvmTarget, ParsedEnv)`
+/// While `LlvmTarget` indexes the 20 machine-layout rows of `TARGET_PROFILES` and `ParsedTarget`
+/// pairs one with a `ParsedEnv`, `TargetId` enumerates the 22 supported `(LlvmTarget, ParsedEnv)`
 /// pairs directly (separating Linux GNU from Linux musl while leaving unsupported combinations
 /// unrepresentable). Every `TargetSpec` couples its `TargetProfile` with a closed `TargetRuntime`
 /// sum type and `Fp16Mode`, using pure `Copy` values and zero-allocation lookups.
 namespace compiler;
 
-/// Closed identifier for each of Blood's 20 supported `(LlvmTarget, ParsedEnv)` targets.
+/// Closed identifier for each of Blood's 22 supported `(LlvmTarget, ParsedEnv)` targets.
 @derive(std.Eq, std.Ord, std.Hash, std.Show, bind.Pack, Copy)
 pub enum TargetId {
     Aarch64MacOs,
@@ -30,6 +30,8 @@ pub enum TargetId {
     Aarch64Watchos,
     Aarch64WatchosSimulator,
     Aarch64Android,
+    Riscv32Imac,
+    Riscv32Imafc,
 }
 
 /// The C library family providing POSIX runtime symbols.
@@ -67,14 +69,15 @@ pub enum TlsDialect {
 }
 
 /// Closed runtime environment contract for a compilation target.
-/// Separating `Posix`, `Windows`, `WasiP1`, and `Freestanding` avoids attaching a host libc or
-/// glibc `errno` identity to WebAssembly targets.
+/// Separating `Posix`, `Windows`, `WasiP1`, `Freestanding` (Wasm), and `BareMetal` (ELF) avoids
+/// conflating WebAssembly linear memory with bare-metal ELF hardware targets.
 @derive(std.Eq, std.Ord, std.Hash, std.Show, bind.Pack, Copy)
 pub enum TargetRuntime {
     Posix { libc: PosixLibc, tls: TlsDialect },
     Windows { crt: WindowsCrt },
     WasiP1,
     Freestanding,
+    BareMetal,
 }
 
 /// How IEEE-754 binary16 conversion helpers (`__truncsfhf2`, `__extendhfsf2`, `__truncdfhf2`,
@@ -150,8 +153,17 @@ priv fn windows_spec(id: TargetId, target: LlvmTarget) -> TargetSpec {
     }
 }
 
-/// Declarative table of all 20 supported target specifications, projected from `TARGET_PROFILES`.
-pub const TARGET_SPECS: [TargetSpec; 20] = [
+priv fn bare_metal_spec(id: TargetId, target: LlvmTarget) -> TargetSpec {
+    TargetSpec {
+        id: id,
+        layout: target_profile(target),
+        runtime: TargetRuntime.BareMetal,
+        fp16: Fp16Mode.FreestandingI32,
+    }
+}
+
+/// Declarative table of all 22 supported target specifications, projected from `TARGET_PROFILES`.
+pub const TARGET_SPECS: [TargetSpec; 22] = [
     posix_spec(TargetId.Aarch64MacOs, LlvmTarget.Aarch64MacOs, PosixLibc.Darwin, TlsDialect.Default),
     posix_spec(TargetId.X86_64MacOs, LlvmTarget.X86_64MacOs, PosixLibc.Darwin, TlsDialect.Default),
     posix_spec(TargetId.X86_64LinuxGnu, LlvmTarget.X86_64Linux, PosixLibc.Gnu, TlsDialect.Default),
@@ -172,6 +184,8 @@ pub const TARGET_SPECS: [TargetSpec; 20] = [
     posix_spec(TargetId.Aarch64Watchos, LlvmTarget.Aarch64Watchos, PosixLibc.Darwin, TlsDialect.Default),
     posix_spec(TargetId.Aarch64WatchosSimulator, LlvmTarget.Aarch64WatchosSimulator, PosixLibc.Darwin, TlsDialect.Default),
     posix_spec(TargetId.Aarch64Android, LlvmTarget.Aarch64Android, PosixLibc.Bionic, TlsDialect.Default),
+    bare_metal_spec(TargetId.Riscv32Imac, LlvmTarget.Riscv32Imac),
+    bare_metal_spec(TargetId.Riscv32Imafc, LlvmTarget.Riscv32Imafc),
 ]
 
 @budget(max_heap_allocs: 0)
@@ -197,6 +211,8 @@ priv fn target_id_index(id: TargetId) -> u64 {
         TargetId.Aarch64Watchos => 17u64,
         TargetId.Aarch64WatchosSimulator => 18u64,
         TargetId.Aarch64Android => 19u64,
+        TargetId.Riscv32Imac => 20u64,
+        TargetId.Riscv32Imafc => 21u64,
     }
 }
 
@@ -231,6 +247,8 @@ pub fn compiler.target_id_from_parsed(pt: ParsedTarget) -> Option<TargetId> {
         (LlvmTarget.Aarch64Watchos, ParsedEnv.Darwin) => .Some(TargetId.Aarch64Watchos),
         (LlvmTarget.Aarch64WatchosSimulator, ParsedEnv.Darwin) => .Some(TargetId.Aarch64WatchosSimulator),
         (LlvmTarget.Aarch64Android, ParsedEnv.Android) => .Some(TargetId.Aarch64Android),
+        (LlvmTarget.Riscv32Imac, ParsedEnv.Elf) => .Some(TargetId.Riscv32Imac),
+        (LlvmTarget.Riscv32Imafc, ParsedEnv.Elf) => .Some(TargetId.Riscv32Imafc),
         _ => .None,
     }
 }
@@ -266,6 +284,8 @@ pub fn compiler.target_spec_for_llvm(t: LlvmTarget) -> TargetSpec {
         LlvmTarget.Aarch64Watchos => TargetId.Aarch64Watchos,
         LlvmTarget.Aarch64WatchosSimulator => TargetId.Aarch64WatchosSimulator,
         LlvmTarget.Aarch64Android => TargetId.Aarch64Android,
+        LlvmTarget.Riscv32Imac => TargetId.Riscv32Imac,
+        LlvmTarget.Riscv32Imafc => TargetId.Riscv32Imafc,
     }
     target_spec(id)
 }
@@ -277,7 +297,7 @@ pub fn compiler.stderr_sink(rt: TargetRuntime) -> StderrSink {
         TargetRuntime.Posix { .. } => StderrSink.PosixWrite,
         TargetRuntime.Windows { .. } => StderrSink.WinWriteFile,
         TargetRuntime.WasiP1 => StderrSink.WasiFdWrite,
-        TargetRuntime.Freestanding => StderrSink.Noop,
+        TargetRuntime.Freestanding | TargetRuntime.BareMetal => StderrSink.Noop,
     }
 }
 
@@ -288,7 +308,7 @@ pub fn compiler.errno_provider(rt: TargetRuntime) -> ErrnoProvider {
         TargetRuntime.Posix { libc, .. } => ErrnoProvider.Host(libc.errno()),
         TargetRuntime.Windows { crt: WindowsCrt.Msvc } => ErrnoProvider.Host(ErrnoKind.MsvcErrno),
         TargetRuntime.WasiP1 => ErrnoProvider.WasiWeakLocation,
-        TargetRuntime.Freestanding => ErrnoProvider.FreestandingStub,
+        TargetRuntime.Freestanding | TargetRuntime.BareMetal => ErrnoProvider.FreestandingStub,
     }
 }
 
@@ -308,6 +328,7 @@ pub fn TargetId.env(id: TargetId) -> ParsedEnv {
         TargetRuntime.Posix { libc: PosixLibc.Bionic, .. } => ParsedEnv.Android,
         TargetRuntime.Windows { crt: WindowsCrt.Msvc } => ParsedEnv.Msvc,
         TargetRuntime.WasiP1 | TargetRuntime.Freestanding => ParsedEnv.Wasm,
+        TargetRuntime.BareMetal => ParsedEnv.Elf,
     }
 }
 
@@ -323,7 +344,7 @@ pub fn TargetId.profile(id: TargetId) -> TargetProfile {
     target_spec(id).layout
 }
 
-/// The canonical LLVM triple for `id` (preserving `-musl` spellings).
+/// The canonical target triple for `id` (preserving `-musl` spellings).
 pub fn TargetId.triple(id: TargetId) -> str {
     id.parsed().triple()
 }

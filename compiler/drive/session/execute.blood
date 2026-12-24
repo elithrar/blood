@@ -360,7 +360,7 @@ priv fn qv2_run_with_warnings(mut daemon: Option<DaemonState>, raw_inv: CliInvoc
     let db = raw_inv.db.clone()
     let fmt = raw_inv.format
     let active_store_dir = k2_store_dir(db)
-    if raw_inv.cmd is .Build { entry, out, target, kind, emit_ir, dev, symbols, strip_blame, no_fallback, state_type, emit_header, rt_prefix, lto, pgo, opt, sanitizer } &&
+    if raw_inv.cmd is .Build { entry, out, target, kind, emit_ir, dev, symbols, strip_blame, no_fallback, state_type, emit_header, rt_prefix, lto, pgo, opt, sanitizer, linker_script } &&
         (try blood.drive_core.BuildTarget.parse(target)).ok() is .Some(bt) &&
         bt.backend() is blood.drive_core.TargetBackend.DirectMcs51 {
         let caps = bt.capabilities()
@@ -374,8 +374,9 @@ priv fn qv2_run_with_warnings(mut daemon: Option<DaemonState>, raw_inv: CliInvoc
         if !kind_ok || (emit_ir && !caps.emit_ir) || dev || symbols || strip_blame || no_fallback ||
             state_type is .Some(_) || (emit_header is .Some(_) && !caps.emit_header) || rt_prefix != "" ||
             (lto is .Some(_) && !caps.lto) || (pgo is .Some(_) && !caps.pgo) ||
-            (opt is .Some(_) && !caps.opt) || (!(sanitizer is .None) && !caps.sanitizers) {
-            return cli_usage_refusal("mcs51 supports firmware builds without host link, IR or optimization flags", fmt)
+            (opt is .Some(_) && !caps.opt) || (!(sanitizer is .None) && !caps.sanitizers) ||
+            (linker_script is .Some(_) && !caps.linker_script) {
+            return cli_usage_refusal("mcs51 supports firmware builds without host link, IR, linker script or optimization flags", fmt)
         }
         if !entry.ends_with(".blood") || out == entry || out.ends_with(".blood") {
             return cli_usage_refusal("use blood build --target mcs51 program.blood -o firmware.bin", fmt)
@@ -488,7 +489,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     let db = inv.db.clone()
     let branch = inv.branch.clone()
     // An IR seed needs a valid target and SDK, but never asks the host linker for an image.
-    if cmd is .Build { kind, out, emit_header, emit_ir, .. } {
+    if cmd is .Build { kind, out, emit_header, emit_ir, linker_script, .. } {
         let triple = qv2_target_triple(cmd)
         // Refuse a header that aliases the library before any store or receipt work can run.
         let refusal = if emit_ir {
@@ -496,7 +497,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
         } else if emit_header is Option.Some(hp) && qv2_header_output_collision(out, hp) {
             Option<str>.Some { value: QV2_HEADER_OUTPUT_COLLISION_MSG }
         } else {
-            qv2_link_refusal(kind, triple, emit_header)
+            qv2_link_refusal(kind, triple, emit_header, linker_script)
         }
         if refusal is .Some(why) {
             return qv2_host_refused(HostRefusal { text: why }, fmt, 1u8)

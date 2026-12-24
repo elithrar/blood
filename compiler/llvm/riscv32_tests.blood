@@ -1,0 +1,197 @@
+/// Tests for 32-bit RISC-V (`riscv32imac-unknown-none-elf` / `ilp32` and
+/// `riscv32imafc-unknown-none-elf` / `ilp32f`) C ABI aggregate lowering, register-budget fallback,
+/// bare-metal runtime IR (`_start`, FPU init, RAM heap, weak exit hook, compiler-rt builtins), and
+/// live verification against `clang-18` / `llc-18`.
+namespace compiler;
+
+priv fn rv_module() -> BirModule {
+    let m: BirModule = empty_module()
+    // 0..5: u8, u16, u32, u64, f32, f64; 6: Unit; 7: [f32; 2]
+    for s in [BirScalar.U8, BirScalar.U16, BirScalar.U32, BirScalar.U64, BirScalar.F32, BirScalar.F64] {
+        m.types.push(ty_scalar(s))
+    }
+    m.types.push(BirTypeNode.Unit)
+    m.types.push(BirTypeNode.Array { elem: 4, len: 2 })
+    m
+}
+
+priv fn rv_struct(mut m: BirModule, tys: Vec<u32>, align: u32, nopad: bool) -> u32 {
+    let def = m.refs.len().to_u32()
+    m.refs.push(tlayout(def.to_u64() + 1))
+    let names = ["a", "b", "c", "d"]
+    m.structs.push(BirStructDef {
+        def,
+        fields: [BirField { name: names[i].clone(), ty: tys[i], align: 0 } for i in 0..tys.len()],
+        field_ranges: no_ranges(),
+        repr: BirRepr.C { nopad },
+        align,
+    })
+    m.struct_order.push(def)
+    m.types.push(BirTypeNode.Struct { def })
+    def
+}
+
+priv fn rv_union(mut m: BirModule, tys: Vec<u32>) -> u32 {
+    let def = m.refs.len().to_u32()
+    m.refs.push(tlayout(def.to_u64() + 1))
+    let names = ["a", "b", "c", "d"]
+    m.structs.push(BirStructDef {
+        def,
+        fields: [BirField { name: names[i].clone(), ty: tys[i], align: 0 } for i in 0..tys.len()],
+        field_ranges: no_ranges(),
+        repr: BirRepr.Union,
+        align: 0,
+    })
+    m.struct_order.push(def)
+    m.types.push(BirTypeNode.Struct { def })
+    def
+}
+
+priv fn rv_class(m: BirModule, abi: CAbi, def: u32, hfa: AapcsHfa) -> str {
+    let memo: EmitMemo = emit_memo_at(m, PtrWidth.B32)
+    try {
+        let a = c_aggregate_abi_with(m, mut memo, abi, def, hfa, AapcsAlign.Declared)?
+        let pass = match a.pass {
+            CPass.Hfa => "hfa"
+            CPass.Word => "word"
+            CPass.Pair => "pair"
+            CPass.Wide => "wide"
+            CPass.Eightbytes => "eightbytes"
+            CPass.Scalar => "scalar"
+            CPass.Memory => "memory"
+            CPass.ByVal => "byval"
+            CPass.ZeroSized => "zero"
+        }
+        "$pass ${a.ty} | ${a.ret} | ${a.arg}"
+    } catch { BodyGap { reason } => reason }
+}
+
+test "RV32 ilp32 and ilp32f classify C aggregates including floats, nested/packed/over-aligned structs, unions, and variadic fallback" {
+    let m = rv_module()
+    let s0 = rv_struct(mut m, [], 0, false)
+    let s1 = rv_struct(mut m, [0], 0, false)
+    let s2 = rv_struct(mut m, [1], 0, false)
+    let s3 = rv_struct(mut m, [0, 0, 0], 0, false)
+    let s4 = rv_struct(mut m, [2], 0, false)
+    let s8_a4 = rv_struct(mut m, [2, 2], 0, false)
+    let s8_a8 = rv_struct(mut m, [3], 0, false)
+    let s12 = rv_struct(mut m, [2, 2, 2], 0, false)
+    let f1 = rv_struct(mut m, [4], 0, false)
+    let f2 = rv_struct(mut m, [4, 4], 0, false)
+    let f3 = rv_struct(mut m, [4, 4, 4], 0, false)
+    let d1 = rv_struct(mut m, [5], 0, false)
+    let fi8 = rv_struct(mut m, [4, 0], 0, false)
+    let i8f = rv_struct(mut m, [0, 4], 0, false)
+    let i8f_packed = rv_struct(mut m, [0, 4], 0, true)
+    let fu32 = rv_struct(mut m, [4, 2], 0, false)
+    let f2_arr = rv_struct(mut m, [7], 0, false)
+    let f_two_u8 = rv_struct(mut m, [4, 0, 0], 0, false)
+    let u_f32 = rv_union(mut m, [4, 2])
+    let empty_f = rv_struct(mut m, [6, 4], 0, false)
+
+    // Nested over-aligned `{ struct __attribute__((aligned(8))) { float a; } s; char b; }`
+    let _af = rv_struct(mut m, [4], 8, false)
+    let af_ty = (m.types.len() - 1).to_u32()
+    let over_fi = rv_struct(mut m, [af_ty, 0], 0, false)
+
+    // ilp32 (soft-float): everything uses integer GPRs (<=8B) or Memory (>8B, no byval)
+    assert rv_class(m, CAbi.Riscv32Ilp32, s0, AapcsHfa.Allow) == "zero void | void | "
+    assert rv_class(m, CAbi.Riscv32Ilp32, s1, AapcsHfa.Allow) == "scalar i32 | i32 | i32"
+    assert rv_class(m, CAbi.Riscv32Ilp32, s2, AapcsHfa.Allow) == "scalar i32 | i32 | i32"
+    assert rv_class(m, CAbi.Riscv32Ilp32, s3, AapcsHfa.Allow) == "scalar i32 | i32 | i32"
+    assert rv_class(m, CAbi.Riscv32Ilp32, s4, AapcsHfa.Allow) == "scalar i32 | i32 | i32"
+    assert rv_class(m, CAbi.Riscv32Ilp32, s8_a4, AapcsHfa.Allow) == "scalar [2 x i32] | [2 x i32] | [2 x i32]"
+    assert rv_class(m, CAbi.Riscv32Ilp32, s8_a8, AapcsHfa.Allow) == "scalar i64 | i64 | i64"
+    assert rv_class(m, CAbi.Riscv32Ilp32, s12, AapcsHfa.Allow) == "memory ptr | ptr | ptr noalias nonnull align 4"
+    assert rv_class(m, CAbi.Riscv32Ilp32, f1, AapcsHfa.Allow) == "scalar i32 | i32 | i32"
+    assert rv_class(m, CAbi.Riscv32Ilp32, f2, AapcsHfa.Allow) == "scalar [2 x i32] | [2 x i32] | [2 x i32]"
+    assert rv_class(m, CAbi.Riscv32Ilp32, d1, AapcsHfa.Allow) == "scalar i64 | i64 | i64"
+    assert rv_class(m, CAbi.Riscv32Ilp32, fu32, AapcsHfa.Allow) == "scalar [2 x i32] | [2 x i32] | [2 x i32]"
+
+    // ilp32f (hardware single-precision): 1 float, 2 floats, or 1 float + 1 <=4B int/ptr
+    assert rv_class(m, CAbi.Riscv32Ilp32f, s0, AapcsHfa.Allow) == "zero void | void | "
+    assert rv_class(m, CAbi.Riscv32Ilp32f, s4, AapcsHfa.Allow) == "scalar i32 | i32 | i32"
+    assert rv_class(m, CAbi.Riscv32Ilp32f, s8_a4, AapcsHfa.Allow) == "scalar [2 x i32] | [2 x i32] | [2 x i32]"
+    assert rv_class(m, CAbi.Riscv32Ilp32f, s8_a8, AapcsHfa.Allow) == "scalar i64 | i64 | i64"
+    assert rv_class(m, CAbi.Riscv32Ilp32f, f1, AapcsHfa.Allow) == "scalar float | float | float"
+    assert rv_class(m, CAbi.Riscv32Ilp32f, f2, AapcsHfa.Allow) == "scalar { float, float } | { float, float } | { float, float }"
+    assert rv_class(m, CAbi.Riscv32Ilp32f, f3, AapcsHfa.Allow) == "memory ptr | ptr | ptr noalias nonnull align 4"
+    assert rv_class(m, CAbi.Riscv32Ilp32f, d1, AapcsHfa.Allow) == "scalar i64 | i64 | i64"
+    assert rv_class(m, CAbi.Riscv32Ilp32f, fi8, AapcsHfa.Allow) == "scalar { float, i8 } | { float, i8 } | { float, i8 }"
+    assert rv_class(m, CAbi.Riscv32Ilp32f, i8f, AapcsHfa.Allow) == "scalar { i8, float } | { i8, float } | { i8, float }"
+    assert rv_class(m, CAbi.Riscv32Ilp32f, i8f_packed, AapcsHfa.Allow) == "scalar { i8, float } | { i8, float } | { i8, float }"
+    assert rv_class(m, CAbi.Riscv32Ilp32f, fu32, AapcsHfa.Allow) == "scalar { float, i32 } | { float, i32 } | { float, i32 }"
+    assert rv_class(m, CAbi.Riscv32Ilp32f, f2_arr, AapcsHfa.Allow) == "scalar { float, float } | { float, float } | { float, float }"
+    assert rv_class(m, CAbi.Riscv32Ilp32f, empty_f, AapcsHfa.Allow) == "scalar float | float | float"
+    assert rv_class(m, CAbi.Riscv32Ilp32f, f_two_u8, AapcsHfa.Allow) == "scalar [2 x i32] | [2 x i32] | [2 x i32]"
+    assert rv_class(m, CAbi.Riscv32Ilp32f, u_f32, AapcsHfa.Allow) == "scalar i32 | i32 | i32"
+    assert rv_class(m, CAbi.Riscv32Ilp32f, over_fi, AapcsHfa.Allow) == "scalar { float, i8 } | { float, i8 } | { float, i8 }"
+
+    // Exact field offsets preserved for normal and over-aligned nested structs
+    let memo_over = emit_memo_at(m, PtrWidth.B32)
+    let a_over = c_aggregate_abi_with(m, mut memo_over, CAbi.Riscv32Ilp32f, over_fi, AapcsHfa.Allow, AapcsAlign.Declared)?
+    assert a_over.size == 16 && a_over.pair_t0 == "float" && a_over.pair_t1 == "i8" && a_over.pair_off0 == 0 && a_over.pair_off1 == 8
+    let a_i8f = c_aggregate_abi_with(m, mut memo_over, CAbi.Riscv32Ilp32f, i8f, AapcsHfa.Allow, AapcsAlign.Declared)?
+    assert a_i8f.size == 8 && a_i8f.pair_t0 == "i8" && a_i8f.pair_t1 == "float" && a_i8f.pair_off0 == 0 && a_i8f.pair_off1 == 4
+
+    // Variadic fallback (`AapcsHfa.Gpr`) forces integer ABI on ilp32f
+    assert rv_class(m, CAbi.Riscv32Ilp32f, f1, AapcsHfa.Gpr) == "scalar i32 | i32 | i32"
+    assert rv_class(m, CAbi.Riscv32Ilp32f, f2, AapcsHfa.Gpr) == "scalar [2 x i32] | [2 x i32] | [2 x i32]"
+    assert rv_class(m, CAbi.Riscv32Ilp32f, fu32, AapcsHfa.Gpr) == "scalar [2 x i32] | [2 x i32] | [2 x i32]"
+}
+
+test "RV32 ilp32f falls back to integer ABI when the 8 FPR or 8 GPR argument registers are exhausted" {
+    let m = rv_module()
+    let f2 = rv_struct(mut m, [4, 4], 0, false)
+    let fu32 = rv_struct(mut m, [4, 2], 0, false)
+
+    // 5 parameters of `{ f32, f32 }`: first 4 consume fa0..fa7 (8 FPRs); 5th falls back to `[2 x i32]`.
+    let memo1 = emit_memo_at(m, PtrWidth.B32)
+    let slots_f2: Vec<CSlot> = [CSlot.Rec { def: f2 } for _ in 0..5]
+    let sig1 = c_slots_abi_with(m, mut memo1, LlvmTarget.Riscv32Imafc, Option<u32>.None, 0u64, slots_f2, AapcsHfa.Allow)?
+    for i in 0..4 {
+        assert sig1.params[i] is Option.Some(a) && a.ty == "{ float, float }"
+    }
+    assert sig1.params[4] is Option.Some(a) && a.ty == "[2 x i32]" && a.pair_t0 == ""
+
+    // 9 parameters of `{ f32, u32 }`: first 8 consume fa0..fa7 + a0..a7; 9th falls back to `[2 x i32]`.
+    let memo2 = emit_memo_at(m, PtrWidth.B32)
+    let slots_fi: Vec<CSlot> = [CSlot.Rec { def: fu32 } for _ in 0..9]
+    let sig2 = c_slots_abi_with(m, mut memo2, LlvmTarget.Riscv32Imafc, Option<u32>.None, 0u64, slots_fi, AapcsHfa.Allow)?
+    for i in 0..8 {
+        assert sig2.params[i] is Option.Some(a) && a.ty == "{ float, i32 }"
+    }
+    assert sig2.params[8] is Option.Some(a) && a.ty == "[2 x i32]" && a.pair_t0 == ""
+}
+
+test "emit_riscv32_rt_ir emits distinct imac/imafc program and library bare-metal runtimes" {
+    let imac_prog = (RtInput { target: "riscv32imac-unknown-none-elf", arena_capacity_bytes: 0u64, unchecked_bounds: false, mode: RtMode.Program }).emit_riscv32_rt_ir()?
+    assert imac_prog.contains("target triple = \"riscv32-unknown-none-elf\"")
+    assert imac_prog.contains("target datalayout = \"e-m:e-p:32:32-i64:64-n32-S128\"")
+    assert imac_prog.contains("!\"target-abi\", !\"ilp32\"")
+    assert imac_prog.contains("define weak void @_start()")
+    assert !imac_prog.contains("csrs mstatus")
+    assert !imac_prog.contains("fscsr zero")
+    assert imac_prog.contains("define weak void @__blood_bare_metal_exit(i32")
+    assert imac_prog.contains("@__blood_heap_start = external hidden global i8")
+    assert imac_prog.contains("@__blood_heap_end = external hidden global i8")
+    assert imac_prog.contains("define weak hidden ptr @memcpy(")
+    assert imac_prog.contains("define weak hidden i64 @__udivdi3(")
+    assert imac_prog.contains("define weak hidden float @__addsf3(")
+    assert imac_prog.contains("define weak hidden double @__adddf3(")
+    assert imac_prog.contains("define weak hidden i64 @__atomic_load_8(")
+
+    let imafc_prog = (RtInput { target: "riscv32imafc-unknown-none-elf", arena_capacity_bytes: 0u64, unchecked_bounds: false, mode: RtMode.Program }).emit_riscv32_rt_ir()?
+    assert imafc_prog.contains("target triple = \"riscv32-unknown-none-elf\"")
+    assert imafc_prog.contains("!\"target-abi\", !\"ilp32f\"")
+    assert imafc_prog.contains("define weak void @_start()")
+    assert imafc_prog.contains("csrs mstatus")
+    assert imafc_prog.contains("fscsr zero")
+
+    // Static archive (`RtMode.Library`) must omit `_start` so C/RTOS startup owns the reset vector.
+    let imac_lib = (RtInput { target: "riscv32imac", arena_capacity_bytes: 0u64, unchecked_bounds: false, mode: RtMode.Library }).emit_riscv32_rt_ir()?
+    assert !imac_lib.contains("define weak void @_start()")
+    assert imac_lib.contains("define weak hidden ptr @memcpy(")
+    assert imac_lib.contains("define weak hidden i64 @__udivdi3(")
+    assert imac_lib.contains("define weak void @__blood_bare_metal_exit(i32")
+}

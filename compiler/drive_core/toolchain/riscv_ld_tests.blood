@@ -1,0 +1,67 @@
+/// Tests for `riscv_ld.blood`: default QEMU virt linker script contract, linker-script flag
+/// detection, and direct `ld.lld` command-line synthesis for bare-metal RV32 targets.
+namespace blood.drive_core;
+
+test "RISCV32_DEFAULT_LINKER_SCRIPT defines the bare-metal startup, TLS, and heap symbol contract" {
+    assert RISCV32_DEFAULT_LINKER_SCRIPT.contains("OUTPUT_ARCH(riscv)")
+    assert RISCV32_DEFAULT_LINKER_SCRIPT.contains("ENTRY(_start)")
+    assert RISCV32_DEFAULT_LINKER_SCRIPT.contains("0x80000000")
+    assert RISCV32_DEFAULT_LINKER_SCRIPT.contains("__global_pointer$")
+    assert RISCV32_DEFAULT_LINKER_SCRIPT.contains("__stack_top")
+    assert RISCV32_DEFAULT_LINKER_SCRIPT.contains("__data_load")
+    assert RISCV32_DEFAULT_LINKER_SCRIPT.contains("__data_start")
+    assert RISCV32_DEFAULT_LINKER_SCRIPT.contains("__data_end")
+    assert RISCV32_DEFAULT_LINKER_SCRIPT.contains("__tdata_load")
+    assert RISCV32_DEFAULT_LINKER_SCRIPT.contains("__tdata_start")
+    assert RISCV32_DEFAULT_LINKER_SCRIPT.contains("__tdata_end")
+    assert RISCV32_DEFAULT_LINKER_SCRIPT.contains("__tbss_start")
+    assert RISCV32_DEFAULT_LINKER_SCRIPT.contains("__tbss_end")
+    assert RISCV32_DEFAULT_LINKER_SCRIPT.contains("__bss_start")
+    assert RISCV32_DEFAULT_LINKER_SCRIPT.contains("__bss_end")
+    assert RISCV32_DEFAULT_LINKER_SCRIPT.contains("__blood_heap_start")
+    assert RISCV32_DEFAULT_LINKER_SCRIPT.contains("__blood_heap_end")
+}
+
+test "bare_metal_ld_flags_have_script detects direct and -Wl-wrapped linker script flags" {
+    assert !bare_metal_ld_flags_have_script([])
+    assert !bare_metal_ld_flags_have_script(["--gc-sections", "-Wl,--Map=out.map"])
+    assert bare_metal_ld_flags_have_script(["-T", "board.ld"])
+    assert bare_metal_ld_flags_have_script(["-Tboard.ld"])
+    assert bare_metal_ld_flags_have_script(["--script=board.ld"])
+    assert bare_metal_ld_flags_have_script(["--script", "board.ld"])
+    assert bare_metal_ld_flags_have_script(["-Wl,-T,board.ld"])
+    assert bare_metal_ld_flags_have_script(["-Wl,-Tboard.ld"])
+    assert bare_metal_ld_flags_have_script(["-Wl,--script=board.ld"])
+    assert bare_metal_ld_flags_have_script(["-Wl,--script,board.ld"])
+}
+
+test "link_bare_metal_elf_argv translates flags, strips host-only flags, and wires script and LTO options" {
+    let plan = LinkPlan {
+        target: RISCV32_IMAFC,
+        out_path: "/tmp/app.elf",
+        objects: ["/tmp/main.o"],
+        kind: LinkKind.Executable,
+        knobs: LinkKnobs { opt: Option.Some(OptLevel.O2), lto: LtoMode.Thin },
+        debug_symbols: true,
+        linker_script: Option.Some("/tmp/esp32c6.ld"),
+    }
+    let inputs = LinkInputs {
+        lib_dirs: ["/tmp/hal"],
+        libs: ["hal"],
+        ld_flags: ["-pthread", "-lm", "-ldl", "-rdynamic", "-pie", "-Wl,--Map=/tmp/app.map", "-Wl,-z,noexecstack", "--no-relax"],
+    }
+    let argv = link_bare_metal_elf_argv(plan, inputs, "/tmp/link.rsp", Option.Some("/tmp/esp32c6.ld"), "/tmp/app.elf.tmp")
+    assert argv.contains("--gc-sections")
+    assert argv.contains("-T") && argv.contains("/tmp/esp32c6.ld")
+    assert argv.contains("-mcpu=generic-rv32")
+    assert argv.contains("-mattr=+m,+a,+f,+c")
+    assert argv.contains("--lto-O2")
+    assert argv.contains("--build-id=sha1")
+    assert argv.contains("@/tmp/link.rsp")
+    assert argv.contains("-L/tmp/hal") && argv.contains("-lhal")
+    assert argv.contains("--Map=/tmp/app.map")
+    assert argv.contains("--no-relax")
+    assert argv.contains("-o") && argv.contains("/tmp/app.elf.tmp")
+    // Host-only flags must never leak into bare-metal ld.lld invocations.
+    assert !argv.contains("-pthread") && !argv.contains("-lm") && !argv.contains("-ldl") && !argv.contains("-rdynamic") && !argv.contains("-pie") && !argv.contains("noexecstack")
+}

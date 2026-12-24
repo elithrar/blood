@@ -161,7 +161,7 @@ priv fn cc_flag_is_target_bound(f: str) -> bool {
         || f == "-arch" || f == "-target-arch-variant"
         || f == "-darwin-target-variant" || f == "-darwin-target-variant-triple"
         || f.starts_with("-Xarch_")
-        || f == "-fms-runtime-lib=dll" || f == "-fPIC"
+        || f == "-fms-runtime-lib=dll" || f == "-fPIC" || f.starts_with("-mabi=")
 }
 
 /// Baseline WebAssembly target features pinned explicitly so older distro toolchains never drift.
@@ -331,7 +331,7 @@ priv const CC_PGO_USE_FLAGS: [str; 5] = [
 pub fn cc_pgo_mode_for(cc_path: str, target: str, purpose: blood.drive_core.EmitPurpose, kind: blood.drive_core.LinkKind, requested: blood.drive_core.PgoMode) -> blood.drive_core.PgoMode {
     if !(purpose is blood.drive_core.EmitPurpose.Release) || !blood.drive_core.link_is_image(kind) { return blood.drive_core.PgoMode.Off }
     let Option.Some { value: pt } = cc_target_resolved(target) else { return blood.drive_core.PgoMode.Off }
-    if pt.is_wasm() || !blood.drive_core.link_cc_is_clang(cc_path) { return blood.drive_core.PgoMode.Off }
+    if pt.is_wasm() || pt.is_bare_metal() || !blood.drive_core.link_cc_is_clang(cc_path) { return blood.drive_core.PgoMode.Off }
     requested.clone()
 }
 

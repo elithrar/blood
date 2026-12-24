@@ -302,7 +302,7 @@ pub fn trampoline_for(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo, 
     let embeds_eh: bool = darwin_frame_eh(target, rt_mode, apple_objc)
     let cb_uw_eh: bool = !embeds_eh && target_is_darwin(target) && apple_objc
     let unwind_eh: bool = embeds_eh || cb_uw_eh
-    let mask_node: bool = !unwind_eh && !guard_jmp && (rt_mode is RtMode.HostExport || rt_mode is RtMode.Shared) && !target_is_wasm(target)
+    let mask_node: bool = !unwind_eh && !guard_jmp && (rt_mode is RtMode.HostExport || rt_mode is RtMode.Shared) && !target_is_wasm(target) && !target_is_bare_metal(target)
     let (env_ty, _, _, res_ty, res_al): (str, u64, u64, str, u64) = cb_env_layout(m, mut memo, f, abi, cb)
     let t = Tramp { allocas: "", site_fn: memo_blame_symbol(m, memo, key)?, target }
     let head: str = ""
@@ -645,6 +645,29 @@ pub fn tramp_struct_val_param(mut body: str, mut t: Tramp, mut c_params: Vec<str
         } else { tramp_alloca(mut t, "%pa$j", c_agg_type_name(m, mut memo, def)?, a.size, a.align)? }
         return "%pa$j"
     }
+    if a.pair_t0 != "" {
+        c_params.push("${a.ty} %p$j")
+        if pa is ParamAbi.Coerced {
+            let la: u64 = if a.align > 8 { a.align } else { 8 }
+            tramp_alloca(mut t, "%pa$j", WORD_PAIR_TY, 16u64, la)?
+            body.push("  store { i64, i64 } zeroinitializer, ptr %pa$j, align 8\n")
+        } else {
+            let tname = c_agg_type_name(m, mut memo, def)?
+            tramp_alloca(mut t, "%pa$j", tname, a.size, a.align)?
+            body.push("  store $tname zeroinitializer, ptr %pa$j, align ${a.align}\n")
+        }
+        let p0: str = if a.pair_off0 == 0 { "%pa$j" } else {
+            body.push("  %pap0_$j = getelementptr inbounds i8, ptr %pa$j, i64 ${a.pair_off0}\n")
+            "%pap0_$j"
+        }
+        if a.pair_t1 == "" {
+            body.push("  store ${a.pair_t0} %p$j, ptr $p0, align 1\n")
+        } else {
+            body.push("  %pav0_$j = extractvalue ${a.ty} %p$j, 0\n  store ${a.pair_t0} %pav0_$j, ptr $p0, align 1\n")
+            body.push("  %pav1_$j = extractvalue ${a.ty} %p$j, 1\n  %pap1_$j = getelementptr inbounds i8, ptr %pa$j, i64 ${a.pair_off1}\n  store ${a.pair_t1} %pav1_$j, ptr %pap1_$j, align 1\n")
+        }
+        return "%pa$j"
+    }
     if a.skip > 0 {
         c_params.push("${a.ty} %p$j")
         let la: u64 = if a.align > 8 { a.align } else { 8 }
@@ -709,7 +732,8 @@ priv fn tramp_pow2_alloc_bytes(bytes: u64) -> Option<u64> {
 /// Exact LLVM `DataLayout::getTypeAllocSize` in bytes for a register-passed [[CAgg]] carrier `a.ty`.
 priv fn tramp_carrier_alloc_size(a: CAgg, ptr_sz: u64) -> u64 fails { BodyGap } {
     match a.pass {
-        CPass.Hfa | CPass.Scalar => a.size
+        CPass.Hfa => a.size
+        CPass.Scalar => if a.regs > a.size { a.regs } else { a.size }
         CPass.Word => 8u64
         CPass.Wide | CPass.Pair => 16u64
         CPass.Eightbytes => {
@@ -801,6 +825,20 @@ priv fn tramp_reg_cover(ty: str, size: u64, ptr_sz: u64) -> u64 {
 /// Marshals an aggregate return value at `vp` into C's return register or `%sret`.
 pub fn tramp_c_struct_ret(mut body: str, mut t: Tramp, m: BirModule, mut memo: EmitMemo, target: LlvmTarget, def: u32, vp: str) -> Option<str> fails { BodyGap } {
     let a = c_aggregate(m, mut memo, target, def)?
+    if a.pair_t0 != "" {
+        let p0: str = if a.pair_off0 == 0 { vp.clone() } else {
+            body.push("  %rsp0 = getelementptr inbounds i8, ptr $vp, i64 ${a.pair_off0}\n")
+            "%rsp0"
+        }
+        if a.pair_t1 == "" {
+            body.push("  %rs = load ${a.pair_t0}, ptr $p0, align 1\n")
+        } else {
+            body.push("  %rsv0 = load ${a.pair_t0}, ptr $p0, align 1\n")
+            body.push("  %rsp1 = getelementptr inbounds i8, ptr $vp, i64 ${a.pair_off1}\n  %rsv1 = load ${a.pair_t1}, ptr %rsp1, align 1\n")
+            body.push("  %rsi0 = insertvalue ${a.ret} poison, ${a.pair_t0} %rsv0, 0\n  %rs = insertvalue ${a.ret} %rsi0, ${a.pair_t1} %rsv1, 1\n")
+        }
+        return Option<str>.Some("%rs")
+    }
     match a.pass {
         CPass.ZeroSized => Option<str>.None
         CPass.Hfa | CPass.Word => { body.push("  %rs = load ${a.ret}, ptr $vp, align ${a.align}\n"); Option<str>.Some("%rs") }

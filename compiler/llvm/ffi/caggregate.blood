@@ -9,7 +9,7 @@ pub fn c_slice_size_ty(a: CAbi) -> str { if c_abi_ptr(a) is PtrWidth.B32 { "i32"
 /// the SysV integer and vector registers a register-passed record takes, which [[c_sig_abi]]
 /// charges against what the signature has left. `sse_mask` retains their order for native
 /// consumers (bit zero is the first *occupied* eightbyte), without parsing LLVM spelling.
-pub struct CAgg { pass: CPass, ty: str, ret: str, arg: str, size: u64, align: u64, regs: u64, skip: u64 = 0, gprs: u64 = 0, sses: u64 = 0, sse_mask: u64 = 0, arg_align: u64 = 0 }
+pub struct CAgg { pass: CPass, ty: str, ret: str, arg: str, size: u64, align: u64, regs: u64, skip: u64 = 0, gprs: u64 = 0, sses: u64 = 0, sse_mask: u64 = 0, arg_align: u64 = 0, pair_t0: str = "", pair_t1: str = "", pair_off0: u64 = 0, pair_off1: u64 = 0 }
 
 /// A record that crosses as nothing: no argument, a `void` result.
 priv fn zero_sized_agg(l: TypeLayout) -> CAgg {
@@ -59,6 +59,8 @@ pub fn c_aggregate_abi_with(m: BirModule, mut memo: EmitMemo, abi: CAbi, def: u3
         CAbi.SysV64 => sysv_agg(m, mut memo.abi, def, tname, l)
         CAbi.Win64 => win64_agg(l)
         CAbi.Wasm32 => wasm32_agg(m, mut memo.abi, def, tname, l, is_struct)
+        CAbi.Riscv32Ilp32 => riscv32_int_agg(l)
+        CAbi.Riscv32Ilp32f => riscv32_ilp32f_agg(m, mut memo.abi, def, l, is_struct, hfa)
     }
 }
 
@@ -93,6 +95,55 @@ priv fn wasm32_agg(m: BirModule, mut memo: AbiMemo, def: u32, tname: str, l: Typ
         }
     }
     byval_agg(tname, l, l.align)
+}
+
+priv fn riscv32_int_leaf_ty(bytes: u8, is_ptr: bool) -> str {
+    if is_ptr { "ptr" } else { "i${bytes.to_u64() * 8u64}" }
+}
+
+/// RISC-V 32-bit integer calling convention (`ilp32`, and integer fallback for `ilp32f`):
+/// `size == 0` crosses as `void`; `size <= 4` coerces to `i32` (1 GPR); `5..=8` coerces to `i64`
+/// when 8-byte aligned else `[2 x i32]` (2 GPRs); `size > 8` crosses indirectly via `ptr` + `sret`.
+pub fn riscv32_int_agg(l: TypeLayout) -> CAgg {
+    let size = l.size
+    if size == 0 { return zero_sized_agg(l) }
+    if size <= 4 {
+        return CAgg { pass: CPass.Scalar, ty: "i32", ret: "i32", arg: "i32", size, align: l.align, regs: 4, gprs: 1, sses: 0 }
+    }
+    if size <= 8 {
+        let ty = if l.align >= 8 { "i64" } else { "[2 x i32]" }
+        return CAgg { pass: CPass.Scalar, ty: ty.clone(), ret: ty.clone(), arg: ty, size, align: l.align, regs: 8, gprs: 2, sses: 0 }
+    }
+    CAgg { pass: CPass.Memory, ty: "ptr", ret: "ptr", arg: "ptr noalias nonnull align ${l.align}", size, align: l.align, regs: 0, gprs: 1, sses: 0 }
+}
+
+/// RISC-V 32-bit hardware single-precision calling convention (`ilp32f`): non-union structs with
+/// 1 float (`float`), 2 floats (`{ float, float }`), or 1 float + 1 `<= 4`-byte integer/pointer
+/// (`{ float, iN }` / `{ iN, float }`) cross in FP/int registers when registers remain; all other
+/// aggregates (and variadic parameters when `hfa is AapcsHfa.Gpr`) fall back to [[riscv32_int_agg]].
+priv fn riscv32_ilp32f_agg(m: BirModule, mut memo: AbiMemo, def: u32, l: TypeLayout, is_struct: bool, hfa: AapcsHfa) -> CAgg {
+    if l.size == 0 { return zero_sized_agg(l) }
+    if !is_struct || hfa is AapcsHfa.Gpr { return riscv32_int_agg(l) }
+    match riscv32_ilp32f_shape(m, mut memo, def) {
+        RiscvIlp32fShape.Integer => riscv32_int_agg(l)
+        RiscvIlp32fShape.OneFloat { off0 } => {
+            CAgg { pass: CPass.Scalar, ty: "float", ret: "float", arg: "float", size: l.size, align: l.align, regs: 4, gprs: 0, sses: 1, pair_t0: "float", pair_off0: off0 }
+        }
+        RiscvIlp32fShape.TwoFloats { off0, off1 } => {
+            CAgg { pass: CPass.Scalar, ty: "{ float, float }", ret: "{ float, float }", arg: "{ float, float }", size: l.size, align: l.align, regs: 8, gprs: 0, sses: 2, pair_t0: "float", pair_t1: "float", pair_off0: off0, pair_off1: off1 }
+        }
+        RiscvIlp32fShape.FloatInt { bytes, is_ptr, off0, off1 } => {
+            let t1 = riscv32_int_leaf_ty(bytes, is_ptr)
+            let ty = "{ float, ${t1} }"
+            CAgg { pass: CPass.Scalar, ty: ty.clone(), ret: ty.clone(), arg: ty, size: l.size, align: l.align, regs: 8, gprs: 1, sses: 1, pair_t0: "float", pair_t1: t1, pair_off0: off0, pair_off1: off1 }
+        }
+        RiscvIlp32fShape.IntFloat { bytes, is_ptr, off0, off1 } => {
+            let t0 = riscv32_int_leaf_ty(bytes, is_ptr)
+            let ty = if off0 == 0 && off1 < 4 { "<{ ${t0}, float }>" } else { "{ ${t0}, float }" }
+            let regs: u64 = if off0 == 0 && off1 < 4 { off1 + 4u64 } else { 8u64 }
+            CAgg { pass: CPass.Scalar, ty: ty.clone(), ret: ty.clone(), arg: ty, size: l.size, align: l.align, regs, gprs: 1, sses: 1, pair_t0: t0, pair_t1: "float", pair_off0: off0, pair_off1: off1 }
+        }
+    }
 }
 
 priv fn llvm_leaf_ty(s: Leaves) -> str {
@@ -225,17 +276,23 @@ pub fn c_slots_abi(m: BirModule, mut memo: EmitMemo, t: LlvmTarget, ret: Option<
 }
 
 pub fn c_slots_abi_with(m: BirModule, mut memo: EmitMemo, t: LlvmTarget, ret: Option<u32>, lead: u64, slots: Vec<CSlot>, hfa: AapcsHfa) -> CSigAbi fails { BodyGap } {
-    let sysv = c_abi(t) is CAbi.SysV64
+    let abi = c_abi(t)
+    let sysv = abi is CAbi.SysV64
+    let rv_fp = abi is CAbi.Riscv32Ilp32f
     let ret_agg: Option<CAgg> = match ret { .Some(def) => Option.Some(c_aggregate(m, mut memo, t, def)?), .None => Option<CAgg>.None }
-    let gpr: u64 = 6
+    let gpr: u64 = if rv_fp { 8 } else { 6 }
     let sse: u64 = 8
-    if ret_agg is .Some(r) && c_in_memory(r) { gpr = 5 }
+    if ret_agg is .Some(r) && c_in_memory(r) { gpr = if gpr > 0 { gpr - 1 } else { 0 } }
     gpr = if gpr > lead { gpr - lead } else { 0 }
     let out: Vec<Option<CAgg>> = Vec.new()
     for s in slots {
         match s {
             CSlot.Gpr { n } => { gpr = if gpr > n { gpr - n } else { 0 }; out.push(Option<CAgg>.None) }
-            CSlot.Sse => { if sse > 0 { sse = sse - 1 }; out.push(Option<CAgg>.None) }
+            CSlot.Sse => {
+                if sse > 0 { sse = sse - 1 }
+                else if rv_fp && gpr > 0 { gpr = gpr - 1 }
+                out.push(Option<CAgg>.None)
+            }
             CSlot.Free => out.push(Option<CAgg>.None)
             CSlot.Rec { def } => {
                 let a = c_aggregate_param(m, mut memo, t, def, hfa)?
@@ -245,6 +302,21 @@ pub fn c_slots_abi_with(m: BirModule, mut memo: EmitMemo, t: LlvmTarget, ret: Op
                         sse = sse - a.sses
                         out.push(Option.Some(a))
                     } else { out.push(Option.Some(byval_agg(c_agg_type_name(m, mut memo, def)?, TypeLayout { size: a.size, align: a.align }, 8u64))) }
+                } else if rv_fp {
+                    if a.sses > 0 {
+                        if a.gprs <= gpr && a.sses <= sse {
+                            gpr = gpr - a.gprs
+                            sse = sse - a.sses
+                            out.push(Option.Some(a))
+                        } else {
+                            let fb = riscv32_int_agg(TypeLayout { size: a.size, align: a.align })
+                            gpr = if gpr > fb.gprs { gpr - fb.gprs } else { 0 }
+                            out.push(Option.Some(fb))
+                        }
+                    } else {
+                        gpr = if gpr > a.gprs { gpr - a.gprs } else { 0 }
+                        out.push(Option.Some(a))
+                    }
                 } else { out.push(Option.Some(a)) }
             }
         }
@@ -263,25 +335,42 @@ pub fn c_param_slot(cp: CParam, kind: FfiKind) -> CSlot {
     }
 }
 
+priv fn c_param_slot_for(abi: CAbi, cp: CParam, kind: FfiKind) -> CSlot {
+    if abi is CAbi.Riscv32Ilp32f {
+        return match cp {
+            CParam.Float { scalar: BirScalar.F32 } => CSlot.Sse
+            CParam.Float { .. } => CSlot.Gpr { n: 2 }
+            CParam.Int { scalar } => {
+                let sz = scalar_layout(scalar).size
+                CSlot.Gpr { n: if sz <= 4 { 1 } else if sz <= 8 { 2 } else { 4 } }
+            }
+            _ => c_param_slot(cp, kind)
+        }
+    }
+    c_param_slot(cp, kind)
+}
+
 priv fn c_ret_def(ret: CRet) -> Option<u32> { match ret { CRet.StructVal { def } => Option.Some(def), _ => Option<u32>.None } }
 
 /// [[c_slots_abi]] for a C call's signature: an Objective-C send's selector follows `self`, and an
 /// indirect call's first parameter is the function pointer, no argument.
 pub fn c_sig_abi(m: BirModule, mut memo: EmitMemo, t: LlvmTarget, sig: CSignature) -> CSigAbi fails { BodyGap } {
+    let abi = c_abi(t)
     let slots: Vec<CSlot> = Vec.new()
     for i in 0..sig.params.len() {
-        slots.push(if i == 0 && sig.kind is FfiKind.Indirect { CSlot.Free } else { c_param_slot(sig.params[i], sig.kind) })
+        slots.push(if i == 0 && sig.kind is FfiKind.Indirect { CSlot.Free } else { c_param_slot_for(abi, sig.params[i], sig.kind) })
     }
     let lead: u64 = if objc_sel_of(sig) is Option.Some { 1 } else { 0 }
-    // ARM64 Windows MSVC ABI passes all HFA parameters of a variadic function in GPR words / indirect memory.
-    let hfa = if t is LlvmTarget.Aarch64Windows && sig.variadic_from is Option.Some { AapcsHfa.Gpr } else { AapcsHfa.Allow }
+    // ARM64 Windows MSVC and RV32 ilp32f pass variadic aggregates via GPR words / indirect memory.
+    let hfa = if (t is LlvmTarget.Aarch64Windows || abi is CAbi.Riscv32Ilp32f) && sig.variadic_from is Option.Some { AapcsHfa.Gpr } else { AapcsHfa.Allow }
     c_slots_abi_with(m, mut memo, t, c_ret_def(sig.ret), lead, slots, hfa)?
 }
 
 /// [[c_slots_abi]] for the C function a callback or block invoke is: a block's literal pointer
 /// comes first (`lead` 1).
 pub fn c_cb_abi(m: BirModule, mut memo: EmitMemo, t: LlvmTarget, cb: CCallback, lead: u64) -> CSigAbi fails { BodyGap } {
-    c_slots_abi(m, mut memo, t, c_ret_def(cb.ret), lead, [c_param_slot(p, FfiKind.Plain) for p in cb.params])?
+    let abi = c_abi(t)
+    c_slots_abi(m, mut memo, t, c_ret_def(cb.ret), lead, [c_param_slot_for(abi, p, FfiKind.Plain) for p in cb.params])?
 }
 
 /// Parameter `j`'s record classification, which a `StructVal` parameter always has.
@@ -318,6 +407,7 @@ pub fn c_agg_scratch(mut out: str, fe: FnEmitter, mut slots: CallSlots, c: FnCtx
 /// record aligned below the 8 bytes its stack slot claims is staged in an 8-aligned slot first, so
 /// the `align 8` the attribute promises of its pointer holds.
 pub fn c_agg_scratch_of(mut out: str, fe: FnEmitter, mut slots: CallSlots, m: BirModule, mut memo: EmitMemo, def: u32, a: CAgg, ret: bool) fails { BodyGap } {
+    if a.pair_t0 != "" { return }
     let stk_al: u64 = if a.align > 8 { a.align } else { 8u64 }
     match a.pass {
         CPass.Hfa | CPass.ZeroSized => ()
@@ -382,6 +472,7 @@ pub fn c_allocas(mut out: str, fe: FnEmitter, mut slots: CallSlots, c: FnCtx, m:
 
 pub fn c_ret_storage(mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, mut s: CSite, dst: u32, def: u32) -> str fails { BodyGap } {
     let a = c_aggregate(m,mut memo,c.target,def)?
+    if a.pair_t0 != "" { return "" }
     match a.pass {
         CPass.Hfa | CPass.ZeroSized => ""
         CPass.Memory | CPass.ByVal => { c_operand(mut s,"ptr",render_sret_arg(c_agg_type_name(m, mut memo, def)?, a.align, SretAccess.Writable, ""),"%areg_$dst"); "" }
@@ -399,6 +490,28 @@ pub fn c_agg_result(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut
         push_ir_store(mut out, fe, slot_ty, "zeroinitializer", dptr, slot_al)
     }
     let n = if c_in_memory(a) || a.pass is CPass.ZeroSized { 0 } else { fresh_tmp(mut fe) }
+    if a.pair_t0 != "" {
+        let cirr = ir_id("%cirr_", n)
+        inst_ir3(mut out, fe, "  ~0 = call ~1 ~2", cirr, ret, callee)
+        let p0: str = if a.pair_off0 == 0 { dptr.clone() } else {
+            let gp0 = ir_id("%cagp0_", n)
+            inst_ir3(mut out, fe, "  ~0 = getelementptr inbounds i8, ptr ~1, i64 ~2", gp0, dptr, ir_id("", a.pair_off0))
+            gp0
+        }
+        if a.pair_t1 == "" {
+            push_ir_store(mut out, fe, a.pair_t0, cirr, p0, 1u64)
+        } else {
+            let v0 = ir_id("%cagv0_", n)
+            let v1 = ir_id("%cagv1_", n)
+            let gp1 = ir_id("%cagp1_", n)
+            inst_ir3(mut out, fe, "  ~0 = extractvalue ~1 ~2, 0", v0, ret, cirr)
+            push_ir_store(mut out, fe, a.pair_t0, v0, p0, 1u64)
+            inst_ir3(mut out, fe, "  ~0 = extractvalue ~1 ~2, 1", v1, ret, cirr)
+            inst_ir3(mut out, fe, "  ~0 = getelementptr inbounds i8, ptr ~1, i64 ~2", gp1, dptr, ir_id("", a.pair_off1))
+            push_ir_store(mut out, fe, a.pair_t1, v1, gp1, 1u64)
+        }
+        return
+    }
     match a.pass {
         CPass.ZeroSized => inst_ir1(mut out, fe, "  call void ~0", callee)
         CPass.Hfa => {
@@ -419,7 +532,8 @@ pub fn c_agg_result(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut
                 inst_ir2(mut out, fe, "  ~0 = zext i1 ~1 to i8", cirz, cirr)
                 push_ir_store(mut out, fe, "i8", cirz, stk, stk_al)
             } else { push_ir_store(mut out, fe, ret, cirr, stk, stk_al) }
-            push_memcpy(mut out, fe,dptr,align,stk,stk_al,a.size)
+            let copy_len = if a.size < a.regs { a.size } else { a.regs }
+            push_memcpy(mut out, fe,dptr,align,stk,stk_al,copy_len)
         }
         CPass.Memory | CPass.ByVal => inst_ir1(mut out, fe, "  call void ~0", callee)
         _ => {
@@ -439,6 +553,30 @@ pub fn c_agg_arg_ptr(mut out: str, mut fe: FnEmitter, mut s: CSite, src_ptr: str
     let arr_ty = a.ty
     let align = a.align
     if a.pass is CPass.ZeroSized { return }
+    if a.pair_t0 != "" {
+        let n = fresh_tmp(mut fe)
+        let p0: str = if a.pair_off0 == 0 { src_ptr.clone() } else {
+            let gp0 = ir_id("%cap0_", n)
+            inst_ir3(mut out, fe, "  ~0 = getelementptr inbounds i8, ptr ~1, i64 ~2", gp0, src_ptr, ir_id("", a.pair_off0))
+            gp0
+        }
+        let v0 = ir_id("%cav0_", n)
+        push_ir_load(mut out, fe, v0, a.pair_t0, p0, 1u64)
+        if a.pair_t1 == "" {
+            c_operand(mut s, arr_ty, arr_ty, v0)
+        } else {
+            let gp1 = ir_id("%cap1_", n)
+            let v1 = ir_id("%cav1_", n)
+            let i0 = ir_id("%cai0_", n)
+            let i1 = ir_id("%cai1_", n)
+            inst_ir3(mut out, fe, "  ~0 = getelementptr inbounds i8, ptr ~1, i64 ~2", gp1, src_ptr, ir_id("", a.pair_off1))
+            push_ir_load(mut out, fe, v1, a.pair_t1, gp1, 1u64)
+            inst_ir4(mut out, fe, "  ~0 = insertvalue ~1 poison, ~2 ~3, 0", i0, arr_ty, a.pair_t0, v0)
+            inst_ir4(mut out, fe, "  ~0 = insertvalue ~1 ~2, ~3, 1", i1, arr_ty, i0, "${a.pair_t1} ${v1}")
+            c_operand(mut s, arr_ty, arr_ty, i1)
+        }
+        return
+    }
     if a.pass is CPass.ByVal && a.align < a.arg_align {
         let stk = c_slot(mut fe)
         push_memcpy(mut out, fe, stk, a.arg_align, src_ptr, align, a.size)
@@ -453,7 +591,9 @@ pub fn c_agg_arg_ptr(mut out: str, mut fe: FnEmitter, mut s: CSite, src_ptr: str
         let stk_al: u64 = if align > 8 { align } else { 8u64 }
         let stk = c_slot(mut fe)
         let n = fresh_tmp(mut fe)
-        push_memcpy(mut out, fe,stk,stk_al,src_ptr,align,a.size)
+        let copy_len = if a.size < a.regs { a.size } else { a.regs }
+        if copy_len < a.regs { push_ir_store(mut out, fe, arr_ty, "zeroinitializer", stk, stk_al) }
+        push_memcpy(mut out, fe,stk,stk_al,src_ptr,align,copy_len)
         let cir = ir_id("%cir_", n)
         if arr_ty == "i1" {
             let nid = ir_id("", n)

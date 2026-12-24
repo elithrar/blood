@@ -558,7 +558,7 @@ priv fn emit_objc_block_invoke(mut out: str, mut memo: EmitMemo, mut traps: Trap
     let embeds_eh: bool = darwin_frame_eh(target, rt_mode, apple_objc)
     let unwind_eh: bool = embeds_eh || (target_is_darwin(target) && apple_objc)
     let blk_uw_save: bool = unwind_eh && !embeds_eh
-    let blk_mask_node: bool = !unwind_eh && !guard_jmp && (rt_mode is RtMode.HostExport || rt_mode is RtMode.Shared) && !target_is_wasm(target)
+    let blk_mask_node: bool = !unwind_eh && !guard_jmp && (rt_mode is RtMode.HostExport || rt_mode is RtMode.Shared) && !target_is_wasm(target) && !target_is_bare_metal(target)
     let guarded_pop: bool = wrap_pool && target_is_darwin(target) && apple_objc
     let pop_sym: str = if guarded_pop { "blood_objc_try_pool_pop" } else { "objc_autoreleasePoolPop" }
     push_cb_cont_save_clear(mut body, mut t, mut traps, rt_mode, target)?

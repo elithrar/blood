@@ -9,6 +9,8 @@ pub enum CAbi {
     SysV64,
     Win64,
     Wasm32,
+    Riscv32Ilp32,
+    Riscv32Ilp32f,
 }
 
 /// The C ABI a target crosses calls under, projected directly from `TARGET_PROFILES`.
@@ -17,8 +19,13 @@ pub fn c_abi(t: LlvmTarget) -> CAbi {
     target_profile(t).c_abi
 }
 
-/// The pointer width a C ABI lays its records out at: 4 bytes on Wasm32, 8 bytes on 64-bit targets.
-pub fn c_abi_ptr(a: CAbi) -> PtrWidth { if a is CAbi.Wasm32 { PtrWidth.B32 } else { PtrWidth.B64 } }
+/// The pointer width a C ABI lays its records out at: 4 bytes on Wasm32 and RV32, 8 bytes on 64-bit targets.
+pub fn c_abi_ptr(a: CAbi) -> PtrWidth {
+    match a {
+        CAbi.Wasm32 | CAbi.Riscv32Ilp32 | CAbi.Riscv32Ilp32f => PtrWidth.B32
+        CAbi.Aapcs64 | CAbi.SysV64 | CAbi.Win64 => PtrWidth.B64
+    }
+}
 
 /// The ABI's name, for a refusal that says which convention was asked for.
 pub fn c_abi_name(a: CAbi) -> str {
@@ -27,6 +34,8 @@ pub fn c_abi_name(a: CAbi) -> str {
         CAbi.SysV64 => "SysV64"
         CAbi.Win64 => "Win64"
         CAbi.Wasm32 => "Wasm32"
+        CAbi.Riscv32Ilp32 => "Riscv32Ilp32"
+        CAbi.Riscv32Ilp32f => "Riscv32Ilp32f"
     }
 }
 
@@ -2069,4 +2078,154 @@ pub fn pointee_depth(m: BirModule, pa: ParamAbi, want: Option<u32>) -> u64 {
 
 pub fn is_view_str(m: BirModule, ty: u32) -> bool {
     m.types[ty.to_u64()] is BirTypeNode.View { elem } && m.types[elem.to_u64()] is BirTypeNode.Str
+}
+
+/// One flattened scalar field of a C aggregate under the RISC-V `ilp32f` hardware floating-point
+/// calling convention (`XLEN = 32`, `FLEN = 32`).
+@derive(std.Eq, Copy)
+pub enum RiscvFpField {
+    F32,
+    Int { bytes: u8, is_ptr: bool },
+}
+
+/// RISC-V `ilp32f` hardware floating-point aggregate classification: non-union structs with
+/// 1 float, 2 floats, or 1 float + 1 integer/pointer (`<= 4` bytes) pass in FP/int registers,
+/// carrying exact byte offsets within the root struct so packed (`@repr(C, nopad)`) and
+/// over-aligned nested structs pack/unpack every field without guessing layout padding.
+@derive(std.Eq, Copy)
+pub enum RiscvIlp32fShape {
+    Integer,
+    OneFloat { off0: u64 },
+    TwoFloats { off0: u64, off1: u64 },
+    FloatInt { bytes: u8, is_ptr: bool, off0: u64, off1: u64 },
+    IntFloat { bytes: u8, is_ptr: bool, off0: u64, off1: u64 },
+}
+
+@derive(std.Eq, Copy)
+priv struct RiscvFpSlot {
+    field: RiscvFpField,
+    offset: u64,
+}
+
+priv struct RiscvFpCollector {
+    fields: Vec<RiscvFpSlot> = []
+    ok: bool = true
+    active_recs: Set<u32> = Set.new<u32>()
+    active_tys: Set<u32> = Set.new<u32>()
+}
+
+priv fn riscv_fp_push(mut st: RiscvFpCollector, f: RiscvFpField, offset: u64) {
+    if !st.ok { return }
+    if st.fields.len() >= 2u64 {
+        st.ok = false
+        return
+    }
+    st.fields.push(RiscvFpSlot { field: f, offset })
+}
+
+priv fn riscv_fp_walk_struct(m: BirModule, mut memo: AbiMemo, def: u32, at: u64, mut st: RiscvFpCollector) {
+    if !st.ok { return }
+    if st.active_recs.contains(def) { st.ok = false; return }
+    let Option.Some(index) = memo_struct_row(memo, def) else { st.ok = false; return }
+    let row = m.structs[index.to_u64()]
+    if row.repr is BirRepr.Union { st.ok = false; return }
+    let Option.Some(plan) = struct_plan(m, mut memo, def) else { st.ok = false; return }
+    let _ = st.active_recs.insert(def)
+    for i in 0..row.fields.len() {
+        if !st.ok { break }
+        if i >= plan.offsets.len() { st.ok = false; break }
+        let Option.Some(next) = checked_add(at, plan.offsets[i]) else { st.ok = false; break }
+        riscv_fp_walk_ty(m, mut memo, row.fields[i].ty, next, mut st)
+    }
+    let _ = st.active_recs.remove(def)
+}
+
+priv fn riscv_fp_walk_ty(m: BirModule, mut memo: AbiMemo, ty: u32, at: u64, mut st: RiscvFpCollector) {
+    if !st.ok { return }
+    if ty.to_u64() >= m.types.len() { st.ok = false; return }
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Unit => ()
+        BirTypeNode.Bool => riscv_fp_push(mut st, RiscvFpField.Int { bytes: 1u8, is_ptr: false }, at)
+        BirTypeNode.Scalar { scalar } => match scalar {
+            BirScalar.F32 => riscv_fp_push(mut st, RiscvFpField.F32, at)
+            BirScalar.I8 | BirScalar.U8 => riscv_fp_push(mut st, RiscvFpField.Int { bytes: 1u8, is_ptr: false }, at)
+            BirScalar.I16 | BirScalar.U16 => riscv_fp_push(mut st, RiscvFpField.Int { bytes: 2u8, is_ptr: false }, at)
+            BirScalar.I32 | BirScalar.U32 => riscv_fp_push(mut st, RiscvFpField.Int { bytes: 4u8, is_ptr: false }, at)
+            BirScalar.F16 | BirScalar.F64 | BirScalar.I64 | BirScalar.U64 => { st.ok = false }
+        }
+        BirTypeNode.Buf { .. } | BirTypeNode.Fn { .. } | BirTypeNode.RuntimeCell { .. } => {
+            riscv_fp_push(mut st, RiscvFpField.Int { bytes: 4u8, is_ptr: true }, at)
+        }
+        BirTypeNode.View { elem } | BirTypeNode.Mut { elem } => {
+            if view_is_pair(m, elem) { st.ok = false }
+            else { riscv_fp_push(mut st, RiscvFpField.Int { bytes: 4u8, is_ptr: true }, at) }
+        }
+        BirTypeNode.Struct { def } => riscv_fp_walk_struct(m, mut memo, def, at, mut st)
+        BirTypeNode.Enum { def } => match enum_layout(m, mut memo, def) {
+            Option.Some(el) => match el.encoding {
+                EnumEncoding.Fieldless => {
+                    let sz = scalar_layout(el.tag).size
+                    if sz == 1 || sz == 2 || sz == 4 {
+                        riscv_fp_push(mut st, RiscvFpField.Int { bytes: sz.to_u8(), is_ptr: false }, at)
+                    } else { st.ok = false }
+                }
+                EnumEncoding.Uninhabited => ()
+                EnumEncoding.Tagged | EnumEncoding.Niche { .. } => { st.ok = false }
+            }
+            Option.None => { st.ok = false }
+        }
+        BirTypeNode.Array { elem, len } => {
+            if st.active_tys.contains(ty) { st.ok = false; return }
+            let Option.Some(el) = type_layout(m, mut memo, elem) else { st.ok = false; return }
+            if el.size == 0 || len == 0u32 { return }
+            if len > 2u32 { st.ok = false; return }
+            let _ = st.active_tys.insert(ty)
+            for k in 0u32..len {
+                if !st.ok { break }
+                let Option.Some(step) = checked_mul(el.size, k.to_u64()) else { st.ok = false; break }
+                let Option.Some(next) = checked_add(at, step) else { st.ok = false; break }
+                riscv_fp_walk_ty(m, mut memo, elem, next, mut st)
+            }
+            let _ = st.active_tys.remove(ty)
+        }
+        BirTypeNode.Tuple { items } => {
+            if st.active_tys.contains(ty) { st.ok = false; return }
+            let Option.Some(plan) = tuple_plan(m, mut memo, ty) else { st.ok = false; return }
+            let _ = st.active_tys.insert(ty)
+            for i in 0..items.len() {
+                if !st.ok { break }
+                if i >= plan.offsets.len() { st.ok = false; break }
+                let Option.Some(next) = checked_add(at, plan.offsets[i]) else { st.ok = false; break }
+                riscv_fp_walk_ty(m, mut memo, items[i], next, mut st)
+            }
+            let _ = st.active_tys.remove(ty)
+        }
+        BirTypeNode.Str | BirTypeNode.Slice { .. } | BirTypeNode.Closure { .. } | BirTypeNode.Simd { .. } => { st.ok = false }
+    }
+}
+
+/// Classifies a C struct `def` under RISC-V `ilp32f` hardware floating-point calling convention
+/// rules (flattening nested non-union structs and arrays, ignoring zero-sized fields).
+pub fn riscv32_ilp32f_shape(m: BirModule, mut memo: AbiMemo, def: u32) -> RiscvIlp32fShape {
+    let st = RiscvFpCollector {}
+    riscv_fp_walk_struct(m, mut memo, def, 0u64, mut st)
+    if !st.ok { return RiscvIlp32fShape.Integer }
+    if st.fields.len() == 1u64 {
+        let s0 = st.fields[0]
+        return match s0.field {
+            RiscvFpField.F32 => RiscvIlp32fShape.OneFloat { off0: s0.offset }
+            RiscvFpField.Int { .. } => RiscvIlp32fShape.Integer
+        }
+    }
+    if st.fields.len() == 2u64 {
+        let s0 = st.fields[0]
+        let s1 = st.fields[1]
+        return match (s0.field, s1.field) {
+            (RiscvFpField.F32, RiscvFpField.F32) => RiscvIlp32fShape.TwoFloats { off0: s0.offset, off1: s1.offset }
+            (RiscvFpField.F32, RiscvFpField.Int { bytes, is_ptr }) => RiscvIlp32fShape.FloatInt { bytes, is_ptr, off0: s0.offset, off1: s1.offset }
+            (RiscvFpField.Int { bytes, is_ptr }, RiscvFpField.F32) => RiscvIlp32fShape.IntFloat { bytes, is_ptr, off0: s0.offset, off1: s1.offset }
+            _ => RiscvIlp32fShape.Integer
+        }
+    }
+    RiscvIlp32fShape.Integer
 }

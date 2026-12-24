@@ -99,6 +99,10 @@ test "target arch: triple wins, and empty triple checks PROCESSOR_ARCHITECTURE o
     assert libllvm_arch_name(libllvm_arch("x86_64-unknown-linux-gnu")) == "X86" && libllvm_arch_name(libllvm_arch("x86_64-apple-darwin27.0.0")) == "X86"
     assert libllvm_arch_name(libllvm_arch("i686-pc-linux-gnu")) == "X86"
     assert libllvm_arch_name(libllvm_arch("wasm32-unknown-unknown")) == "WebAssembly" && libllvm_arch_name(libllvm_arch("wasm32-wasip1")) == "WebAssembly"
+    assert libllvm_arch_name(libllvm_arch("riscv32-unknown-none-elf")) == "RISCV"
+    assert libllvm_arch_name(libllvm_arch("riscv32imac-unknown-none-elf")) == "RISCV"
+    assert libllvm_arch_name(libllvm_arch("riscv32imafc-unknown-none-elf")) == "RISCV"
+    assert libllvm_arch_name(libllvm_arch("riscv64-unknown-linux-gnu")) == "RISCV"
     // Windows host arch detection (target_os = std.os.Os.Windows): ARM64 -> AArch64, AMD64/empty -> X86.
     assert libllvm_arch_name(libllvm_arch_for("", std.os.Os.Windows, "ARM64", std.os.CpuArch.X86_64)) == "AArch64"
     assert libllvm_arch_name(libllvm_arch_for("", std.os.Os.Windows, "arm64", std.os.CpuArch.X86_64)) == "AArch64"
@@ -118,6 +122,7 @@ test "target arch: triple wins, and empty triple checks PROCESSOR_ARCHITECTURE o
     assert libllvm_is_non_elf_triple("x86_64-pc-windows-msvc") && libllvm_is_non_elf_triple("aarch64-pc-windows-msvc")
     assert libllvm_is_non_elf_triple("arm64-apple-macosx15.0") && libllvm_is_non_elf_triple("wasm32-unknown-unknown")
     assert !libllvm_is_non_elf_triple("x86_64-unknown-linux-gnu") && !libllvm_is_non_elf_triple("aarch64-unknown-linux-gnu")
+    assert !libllvm_is_non_elf_triple("riscv32imac-unknown-none-elf") && !libllvm_is_non_elf_triple("riscv32imafc-unknown-none-elf")
     // A distribution vendor is the same ELF target; an unsupported triple fails closed as non-ELF.
     assert !libllvm_is_non_elf_triple("x86_64-redhat-linux-gnu") && !libllvm_is_non_elf_triple("aarch64-alpine-linux-musl")
     assert libllvm_is_non_elf_triple("riscv64-unknown-linux-gnu")
@@ -1921,3 +1926,28 @@ test "libLLVM emits .llvm_addrsig on ELF objects (keeping empty asm barriers, sk
         }
     }
 }
+
+test "libLLVM compiles bare-metal riscv32imac and riscv32imafc runtime IR to ELF32 EM_RISCV objects with exact RVC/float-ABI e_flags" {
+    provide { std.os.Libc } {
+        let .Some(l) = libllvm_loaded() else { assert !std.os.linux(); return }
+        for (triple, march, mabi, want_feats, want_flags) in [
+            ("riscv32imac-unknown-none-elf", "-march=rv32imac", "-mabi=ilp32", "+m,+a,+c", 1u32),
+            ("riscv32imafc-unknown-none-elf", "-march=rv32imafc", "-mabi=ilp32f", "+m,+a,+f,+c", 3u32),
+        ] {
+            let rt_ir = (compiler.RtInput { target: triple.clone(), arena_capacity_bytes: 0u64, unchecked_bounds: false, mode: compiler.RtMode.Program }).emit_riscv32_rt_ir()?
+            let cc = CcIdentity { version: "test", target: triple.clone(), flags: ["--target=riscv32-unknown-none-elf", march.clone(), mabi.clone()] }
+            let o = emit_llvm_options_at(cc, Option.Some(2i32))
+            assert o.triple == triple && o.cpu == "generic-rv32" && o.features == want_feats && o.elf
+            let obj = libllvm_compile_one(l, rt_ir, "rv32_rt", o)?
+            // ELF32 little-endian header: magic \x7fELF, class=1 (ELF32), data=1 (LSB), e_machine=0xf3 (EM_RISCV), e_flags at [36..40]
+            assert obj.len() >= 52u64
+            assert obj[0] == 0x7fu8 && obj[1] == 0x45u8 && obj[2] == 0x4cu8 && obj[3] == 0x46u8
+            assert obj[4] == 1u8 && obj[5] == 1u8
+            let e_machine: u32 = obj[18].to_u32() | (obj[19].to_u32() << 8u32)
+            assert e_machine == 0xf3u32
+            let e_flags: u32 = obj[36].to_u32() | (obj[37].to_u32() << 8u32) | (obj[38].to_u32() << 16u32) | (obj[39].to_u32() << 24u32)
+            assert e_flags == want_flags
+        }
+    }
+}
+

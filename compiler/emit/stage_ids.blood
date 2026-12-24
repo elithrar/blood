@@ -314,7 +314,12 @@ priv fn binary_identity_from_raw(bytes: [u8], tool_flags: str, linked: Option<St
 /// Render a standalone LLVM IR module holding `@__b2_stage_ids_v1` retained via `@llvm.used`.
 /// Every record byte becomes `\\XX`, so the text is ASCII and cannot fail.
 pub fn render_stage_ids_ll(target: str, record: Vec<u8>) -> str {
-    let out = "source_filename = \"blood\"\ntarget triple = \"${target}\"\n@${STAGE_RECORD_SYMBOL} = private constant [${record.len()} x i8] c\""
+    let llvm_t = compiler.target_from_triple(target)
+    let ir_triple = match llvm_t {
+        Option.Some(lt) => compiler.llvm_ir_triple(lt, target)
+        Option.None => target.clone()
+    }
+    let out = "source_filename = \"blood\"\ntarget triple = \"${ir_triple}\"\n@${STAGE_RECORD_SYMBOL} = private constant [${record.len()} x i8] c\""
     let esc: Vec<u8> = []
     for b in record {
         esc.push(92u8)
@@ -325,6 +330,10 @@ pub fn render_stage_ids_ll(target: str, record: Vec<u8>) -> str {
     out.push("\"\n@llvm.used = appending global [1 x ptr] [ptr @${STAGE_RECORD_SYMBOL}], section \"llvm.metadata\"\n")
     // The strong twin of the runtime prelude's weak null `@__b2_stage_ids_ptr`.
     out.push("define hidden ptr @${STAGE_RECORD_PTR_SYMBOL}() {\n  ret ptr @${STAGE_RECORD_SYMBOL}\n}\n")
+    if llvm_t is Option.Some(lt) {
+        let mf = compiler.target_module_flags_ir(lt, Option.None)
+        if mf != "" { out.push(mf) }
+    }
     out
 }
 

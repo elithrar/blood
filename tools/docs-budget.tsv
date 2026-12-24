@@ -8,9 +8,10 @@ docs/compiler-workflow.md	6500
 docs/features/ownership-spec.md	8000
 docs/guide/README.md	2500
 docs/lexicon.md	24000
-docs/mcs51.md	12000
+docs/mcs51.md	10500
 docs/releasing.md	8500
-docs/targets.md	4500
+docs/riscv32.md	6000
+docs/targets.md	5400
 docs/windows-bootstrap.md	5500
 pkg/README.md	7500
 skills/blood/SKILL.md	18000

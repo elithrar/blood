@@ -1042,7 +1042,7 @@ priv fn emit_entry_ir_direct(spec: EntryIrSpec) -> UnitEmission fails { BodyGap 
             text
         }
     }
-    let buf_flush = if target_is_wasm(target) { Option<UnitSym>.None } else { spec.buf_flush_sym }
+    let buf_flush = if target_is_wasm(target) || target_is_bare_metal(target) { Option<UnitSym>.None } else { spec.buf_flush_sym }
     let main_ir = entry_emit_main(spec, target, buf_flush, mut traps)?
     let meta = match spec.kind {
         EntryIrKind.Program { ret: EntryProgramRet.Fallible { support }, .. } => support.meta.clone()
@@ -1051,7 +1051,8 @@ priv fn emit_entry_ir_direct(spec: EntryIrSpec) -> UnitEmission fails { BodyGap 
     if spec.arena is EntryArena.Used {
         add_rt_syms(mut meta.tls, ["@__blood_arena_base", "@__blood_arena_wm"])
     }
-    let out: str = "source_filename = \"blood\"\ntarget datalayout = \"${shard_layout(target)}\"\ntarget triple = \"${spec.target}\"\n"
+    let ir_triple = llvm_ir_triple(target, spec.target)
+    let out: str = "source_filename = \"blood\"\ntarget datalayout = \"${shard_layout(target)}\"\ntarget triple = \"${ir_triple}\"\n"
     push_tracked_rt_decls(mut out, spec.rt_decls, meta, target_ptr_width(target))?
     match spec.kind {
         EntryIrKind.Program { ret: EntryProgramRet.Fallible { support }, .. } => out.push(support.typedefs)
@@ -1096,6 +1097,8 @@ priv fn emit_entry_ir_direct(spec: EntryIrSpec) -> UnitEmission fails { BodyGap 
     out.push(body)
     out.push(main_ir)
     out.push(unit_attrs_for(unit_unwind_for(target, spec.apple_objc, spec.rt_mode), target, spec.target_attrs))
+    let mf = target_module_flags_ir(target, Option.None)
+    if mf != "" { out.push(mf) }
     UnitEmission { ir: out, meta }
 }
 
@@ -1119,8 +1122,11 @@ priv fn push_entry_blames_linkage(mut out: str, blames: Vec<EntryBlame>, target:
 }
 
 priv fn unit_library_metadata_linkage(target: str, llvm_target: LlvmTarget, blames: Vec<EntryBlame>, linkage: str) -> str {
-    let out = "target triple = \"$target\"\n"
+    let ir_triple = llvm_ir_triple(llvm_target, target)
+    let out = "target datalayout = \"${shard_layout(llvm_target)}\"\ntarget triple = \"$ir_triple\"\n"
     push_entry_blames_linkage(mut out, blames, llvm_target, linkage)
+    let mf = target_module_flags_ir(llvm_target, Option.None)
+    if mf != "" { out.push(mf) }
     out
 }
 
