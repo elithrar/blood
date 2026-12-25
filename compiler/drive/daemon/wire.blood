@@ -88,8 +88,9 @@ priv const DAEMON_MODE_0700: u16 = 0x01c0u16
 /// `BLOOD_DEV_BACKEND` value that `blood.emit.dev_backend_of` rejects causes
 /// `daemon_env_digest` to return `.Err` with a typed `DaemonEnvReject` reason so the caller
 /// runs in-process and reports why.
-priv const DAEMON_ALLOWED_BLOOD_ENV: [str; 21] = [
+priv const DAEMON_ALLOWED_BLOOD_ENV: [str; 23] = [
     "BLOOD_AR",
+    "BLOOD_BACKEND_SDK",
     "BLOOD_BACKTRACE",
     "BLOOD_CACHE_DIR",
     "BLOOD_CC",
@@ -102,6 +103,7 @@ priv const DAEMON_ALLOWED_BLOOD_ENV: [str; 21] = [
     "BLOOD_JOBS",
     "BLOOD_LD",
     "BLOOD_OBJ_CACHE",
+    "BLOOD_PKG_CACHE",
     "BLOOD_PKG_OFFICIAL_REPO",
     "BLOOD_QUERY_CACHE_MB",
     "BLOOD_STD_STORE",
@@ -376,6 +378,12 @@ priv fn daemon_env_digest(entries: [str]) -> Result<str, DaemonEnvReject> {
                         return .Err(.RelativePath { name: k })
                     }
                 }
+                if k == "BLOOD_BACKEND_SDK" || k == "BLOOD_PKG_CACHE" {
+                    let t = std.text.trim(v)
+                    if t != "" && !t.starts_with("/") {
+                        return .Err(.RelativePath { name: k })
+                    }
+                }
                 if k == "BLOOD_DEV_BACKEND" && blood.emit.dev_backend_of(v) is .None {
                     return .Err(.InvalidDevBackend)
                 }
@@ -413,10 +421,12 @@ priv fn daemon_eligible(inv: CliInvocation, env_entries: [str]) -> Option<str> {
     if inv.frozen { return .None }
     if !(inv.profile is ProfileOutput.Off) { return .None }
     if !(inv.cmd is .Check { .. } || inv.cmd is .Build { .. }) { return .None }
-    // Dev builds forward their warnings in the reply. Keep release, IR, PGO and
-    // external pluggable backend builds in-process.
-    if inv.cmd is .Build { dev: false, .. } || inv.cmd is .Build { emit_ir: true, .. } || inv.cmd is .Build { pgo: .Some(.Use { .. }), .. } || inv.cmd is .Build { backend: .Some(_), .. } { return .None }
-    if inv.cmd is .Build { target, .. } && target.trim() != "" && (try blood.drive_core.Target.parse(target)).ok() is Option.None { return .None }
+    // Built-in dev builds and pluggable external backend builds (which run only the Blood
+    // frontend/BIR closure in-daemon and delegate emission out-of-process with isolated stores)
+    // share the resident daemon; keep built-in LLVM release, IR, and PGO-use builds in-process.
+    let is_ext_build = inv.cmd is .Build { backend: .Some(_), .. }
+        || (inv.cmd is .Build { target, .. } && target.trim() != "" && (try blood.drive_core.Target.parse(target)).ok() is Option.None)
+    if (!is_ext_build && inv.cmd is .Build { dev: false, .. }) || inv.cmd is .Build { emit_ir: true, .. } || inv.cmd is .Build { pgo: .Some(.Use { .. }), .. } { return .None }
     daemon_env_digest(env_entries).ok()
 }
 

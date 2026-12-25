@@ -203,6 +203,40 @@ pub fn qv2_build_shape(mut owner: blood.store_v2.Session, decls: Vec<V2Decl>, pr
     shape
 }
 
+/// Collect concrete (non-generic) `@backend(...)` functions in the entry function's `(pkg, ns)`
+/// (excluding the entry itself) in deterministic sorted order so hardware ISRs (e.g. 8051
+/// `@backend(interrupt: N)`) and secondary ELF sections (e.g. eBPF `@backend(section: "tc")`)
+/// survive link closure without needing fake calls from `entry`.
+pub fn qv2_backend_roots(
+    mut owner: blood.store_v2.Session,
+    decls: Vec<V2Decl>,
+    entry: str,
+) -> Vec<blood_core.DefId> needs { std.sys.Fs } fails { HostRefusal } {
+    let Option.Some(ei) = qv2_exact(decls, entry) else { return [] }
+    let entry_pkg = decls[ei].name.pkg.clone()
+    let entry_ns = decls[ei].name.ns.clone()
+    let entry_id = qv2_id(mut owner, decls[ei].name)?
+    let keyed = Map.new<str, blood_core.DefId>()
+    for d in decls {
+        if d.is_test || d.name.pkg != entry_pkg || d.name.ns != entry_ns { continue }
+        let id = qv2_id(mut owner, d.name)?
+        if id == entry_id { continue }
+        let Option.Some(member) = qv2_member_form(mut owner, d.name, id) else { continue }
+        if !blood.codec.has_backend_attrs_tail(member.form.canon.view_of()) { continue }
+        let def: Option<blood.Def> = try blood.ingest.hydrate_slot_def(member.form, member.targets)
+        let Option.Some(hydrated) = def else { continue }
+        if hydrated.backend_attrs.len() == 0u64 { continue }
+        if hydrated.kind is blood.DefKind.Fn { func } && func.type_params.len() == 0u64 {
+            keyed.insert(qv2_target_decl_key(d), id)
+        }
+    }
+    let out: Vec<blood_core.DefId> = []
+    for key in compiler.sorted_text(keyed.keys_view()) {
+        if keyed.get_cloned(key) is .Some(id) { out.push(id) }
+    }
+    out
+}
+
 /// The target rules a link answers before touching the store: a header needs a library kind, an
 /// Apple app target builds one static archive, and `--staticlib` ships arm64 Apple slices and
 /// Linux ELF targets.

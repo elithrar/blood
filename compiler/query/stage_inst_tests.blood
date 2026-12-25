@@ -263,7 +263,7 @@ impl blood_core.Stage<WaveRecorder> for DirectBakeStage {
             let names = bake_runtime_names(target.runtime)
             let catalog = names is .Some(_)
             assert catalog && bake_runtime_whole(names)
-            let direct = bake_direct_at(mut ctx, stage.id, row, ty, target.triple)?
+            let direct = bake_direct_at(mut ctx, stage.id, row, ty, target.triple, host.ptr_width)?
             let vm = bake_vm(mut ctx, row, ty, label, target, catalog)?
             assert (direct is .Some(_)) == stage.direct
             if stage.vm { assert vm[0].answer is .Ready(_) }
@@ -1272,7 +1272,7 @@ impl blood_core.Stage<WaveRecorder> for SitBlockedNeedStage {
         try {
             if s.mode == 0u8 {
                 let cone = CloseCone { bakes: [a, b, c] }
-                let _ = bake_run(mut ctx, sit_unit_row(own), blood.Ordinal.of(0), "own", "x86_64-unknown-linux-gnu", cone, true)?
+                let _ = bake_run(mut ctx, sit_unit_row(own), blood.Ordinal.of(0), "own", "x86_64-unknown-linux-gnu", compiler.PtrWidth.B64, cone, true)?
             } else if s.mode == 1u8 {
                 let cone = sit_dep_cone(move [a, b, c])
                 bake_deps(mut ctx, mut cone)?
@@ -1308,19 +1308,19 @@ test "stage_inst: bake_run, bake_deps, and inst_env route batching faults throug
 
     // bake_run preserves the first Need while still demanding later dependent consts.
     let r_two = WaveRecorder.new(snap, prod)
-    assert (try bake_run(mut r_two, sit_unit_row(own), blood.Ordinal.of(0), "own", "x86_64-unknown-linux-gnu", CloseCone { bakes: [d1, d2] }, true)) is .Err(.Need(p_two)) && p_two == member_product(d1, .Contract)
+    assert (try bake_run(mut r_two, sit_unit_row(own), blood.Ordinal.of(0), "own", "x86_64-unknown-linux-gnu", compiler.PtrWidth.B64, CloseCone { bakes: [d1, d2] }, true)) is .Err(.Need(p_two)) && p_two == member_product(d1, .Contract)
     assert r_two.demands == [want_c1, want_c2]
 
     // bake_run propagates a later Inconsistent immediately after an earlier Need without probing d3.
     let r_ni = WaveRecorder.new(snap, prod)
     r_ni.outputs.insert(output_key(member_product(d2, .Contract), .Signature), .None)
-    assert (try bake_run(mut r_ni, sit_unit_row(own), blood.Ordinal.of(0), "own", "x86_64-unknown-linux-gnu", CloseCone { bakes: [d1, d2, d3] }, true)) is .Err(.Inconsistent)
+    assert (try bake_run(mut r_ni, sit_unit_row(own), blood.Ordinal.of(0), "own", "x86_64-unknown-linux-gnu", compiler.PtrWidth.B64, CloseCone { bakes: [d1, d2, d3] }, true)) is .Err(.Inconsistent)
     assert r_ni.demands == [want_c1]
 
     // bake_run propagates an earlier Inconsistent immediately without being overwritten by a later Need.
     let r_in = WaveRecorder.new(snap, prod)
     r_in.outputs.insert(output_key(member_product(d1, .Contract), .Signature), .None)
-    assert (try bake_run(mut r_in, sit_unit_row(own), blood.Ordinal.of(0), "own", "x86_64-unknown-linux-gnu", CloseCone { bakes: [d1, d2] }, true)) is .Err(.Inconsistent)
+    assert (try bake_run(mut r_in, sit_unit_row(own), blood.Ordinal.of(0), "own", "x86_64-unknown-linux-gnu", compiler.PtrWidth.B64, CloseCone { bakes: [d1, d2] }, true)) is .Err(.Inconsistent)
     assert r_in.demands.len() == 0
 
     // bake_deps preserves the first Need and stops immediately on a later Inconsistent.

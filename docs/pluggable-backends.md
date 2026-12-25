@@ -44,11 +44,22 @@ blood build --target mcs51 --backend ../blood-backend-mcs51 -o firmware.bin
 
 ## How it works
 
-1. **Resolve & verify:** `blood` resolves the backend source (`.Path`, `.Workspace`, `.Blood`, or `.Git`), loads its `package.blood`, and enforces Blood's capability ceiling before compiling it.
-2. **Content-addressed host build:** `blood` hashes the backend's sources, `package.lock`, any locally staged `backend_sdk` sources, and the active compiler emitter identity with BLAKE3, compiling the backend once into `<db>/backends/<name>-<hash16>/backend`. Subsequent builds hit the cache immediately.
-3. **Describe handshake:** `blood` spawns the cached backend binary over a piped `"BLBK"` framed `bind.Pack` channel (`WireRequest.Describe`) and validates its `TargetDescriptor` (`ptr_bits`, `endian`, `default_ext`, `supported_formats`, `BackendCapabilities`, `run_refusal`).
-4. **Frontend check & BIR projection:** Blood's full parser, resolver, type checker, ownership checker, effect checker, and monomorphizer run normally on your program, producing a checked `ClosedBundle`. When `TargetDescriptor.wants_ir` is true, `blood` projects checked BIR into the versioned `backend_sdk.IrProgram` wire IR (`IR_SCHEMA_VERSION = 1`).
-5. **Emit & atomic write:** `blood` sends `WireRequest.Compile`, validates every returned `Artifact` suffix against path traversal and duplicates before touching disk, and writes primary and sidecar artifacts atomically.
+1. **Resolve, lock, & verify:** `blood` resolves the backend source (`.Path`, `.Workspace`, `.Blood`, or `.Git`), honors pinned `backends:` entries in `package.lock` (created by `blood pkg lock`, fetched by `blood pkg fetch`, updated via `blood pkg update [name]`, inspected via `blood pkg info <name>`, and fail-closed under `--frozen`), and enforces Blood's capability ceiling on the backend manifest and transitive local deps before compiling.
+2. **Content-addressed host build:** `blood` hashes the backend's `.blood` files, `package.lock`, optional native FFI sources, transitive local `.Path`/`.Workspace` dependency trees, staged `backend_sdk` sources, and the active compiler emitter identity with BLAKE3, compiling inside an isolated per-process store into `<db>/backends/<name>-<hash32>/backend`.
+3. **Describe handshake (cached when pure):** `blood` spawns the cached backend binary over a piped `"BLBK"` framed `bind.Pack` channel (`WireRequest.Describe`) and validates its `TargetDescriptor` (`ptr_bits`, `endian`, `default_ext`, `supported_formats`, `BackendCapabilities`, `run_refusal`). Pure backends (`caps ⊆ [.Stdio]`, `!allow_ffi`) cache `TargetDescriptor` at `describe.pack`.
+4. **Frontend check, 16/32/64-bit layout, & full BIR projection:** Blood's full parser, resolver, type/ownership/effect checker, and monomorphizer run normally — using `PtrWidth.B16` when `desc.ptr_bits <= 16` so `size_of`/`align_of` and `@repr(C)` layouts match 16-bit targets. Concrete `@backend(...)` functions in the entry namespace (e.g. hardware ISRs or secondary eBPF ELF sections) are preserved as link roots alongside `entry`. When `wants_ir` is true, `blood` projects checked BIR (structs, tuples, arrays, enums, places/projections, `mut` params, `AddrOf`, `CheckBounds`, constants, folded `TypeSize`, transitive called pure `std` helpers, and pass-through `@backend(...)` attributes) into canonical, versioned `backend_sdk.IrProgram` (`IR_SCHEMA_VERSION = 1`).
+5. **Emit, authenticated build receipts, & daemon:** Pure backends key authenticated build receipts under `<db>/backends/receipts/<blake3>` so warm and `--frozen` builds replay byte-identical primary and sidecar artifacts without spawning the backend subprocess, preserving output mtimes. External builds also run natively through `BLOOD_DAEMON=1`.
+
+## Pass-through `@backend(...)` attributes
+
+Attach target-specific metadata to `fn`, `const`, `struct`, or `enum` items using repeatable `@backend(...)` attributes with literal key/value pairs, bare flags, or a leading literal:
+
+```blood
+@backend(sfr: 0x90)             priv fn write_p1(v: u8) { let _ = v }
+@backend(interrupt: 1)          pub fn timer0_isr() { write_p1(0x5Au8) }
+@backend(section: "xdp", license: "Dual BSD/GPL")
+pub fn xdp_classify(ctx: u64) -> u64 { ... }
+```
 
 ## Writing a backend with `pkg/backend_sdk`
 
@@ -62,32 +73,15 @@ Package {
     src: "."
     entry: "my_backend.main"
     caps: [.Stdio]
-    deps: [
-        Dep { name: "backend_sdk", caps: [] }
-    ]
+    deps: [Dep { name: "backend_sdk", caps: [] }]
 }
 ```
 
-```blood
-namespace my_backend;
-
-fn main() -> u8 needs { std.sys.Stdio } {
-    let input = match (try std.sys.Stdio.read_all_bytes(backend_sdk.MAX_FRAME_BYTES)).ok() {
-        Option.Some(b) => b
-        Option.None => return 1u8
-    }
-    let reply = backend_sdk.handle_frame(MyBackend {}, input.view_of())
-    let _ = try std.sys.Stdio.write_out(reply.view_of())
-    0u8
-}
-```
-
-Use `blood map backend_sdk --docs` to inspect the full `IrProgram`, `TargetDescriptor`, `CompileRequest`, and `CompileOutput` APIs.
+Use `blood map backend_sdk --docs` to inspect `IrProgram`, `IrInst`, `IrAttr`, `TargetDescriptor`, `CompileRequest`, and `CompileOutput`.
 
 ## Security and trust boundaries
 
-- **Default-deny capabilities:** Omitting `caps` on a `Backend { ... }` entry grants `[.Stdio]` only (stdin/stdout IPC pipe — zero filesystem, network, process, or environment access). Backends that omit `caps: [...]` in their own `package.blood` are refused so implicit host authority can never leak in.
-- **No transitive escalation:** `verify_backend_manifest` checks `mf.caps`, `mf.deps[*].caps`, `mf.grants[*].caps`, `mf.ffi`, and transitive `allow_ffi`/`allow_callbacks` against the ceiling approved on `Backend { ... }`.
-- **Sanitized child process:** Backends run out-of-process with an empty environment (`env: []`) unless `.Env` or `.Process` is explicitly approved, bounded IPC frame sizes (`MAX_FRAME_BYTES`), and hard RPC deadlines.
-- **Compiler-owned disk writes:** Backends return artifact bytes over IPC; `blood` itself validates suffixes (`artifact_suffix_ok`) and writes outputs atomically.
-- **Honest limit:** Blood's static capability check enforces every `needs {}` inside pure Blood code (`allow_ffi: false`), and out-of-process execution isolates crashes and host env vars. OS-level syscall sandboxing (seccomp/pledge/Seatbelt) is not yet wrapped around `allow_ffi: true` backends; granting `allow_ffi: true` remains trusted native code.
+- **Default-deny capabilities:** Omitting `caps` on `Backend { ... }` grants `[.Stdio]` only (zero filesystem, network, process, or env access). Backends omitting `caps: [...]` in `package.blood` are refused.
+- **No transitive escalation:** `verify_backend_manifest` checks `mf.caps`, `mf.deps[*].caps`, `mf.grants[*].caps`, `mf.ffi`, and `allow_ffi`/`allow_callbacks` against the ceiling approved on `Backend { ... }`, and `validate_locked_backends` enforces pins and ceilings before network fetches.
+- **Sanitized child process & compiler-owned writes:** Backends run out-of-process with `env: []` (unless `.Env`/`.Process` is granted), bounded IPC frames (`MAX_FRAME_BYTES`), hard wall-clock deadlines, and symlink-free staging; `blood` validates every returned `Artifact` suffix (`artifact_suffix_ok`) and writes outputs atomically.
+- **Honest limit:** Blood's static capability check enforces every `needs {}` inside pure Blood code (`allow_ffi: false`). OS-level syscall sandboxing (seccomp/pledge/Seatbelt) is not yet wrapped around `allow_ffi: true` backends; `allow_ffi: true` remains trusted native code.

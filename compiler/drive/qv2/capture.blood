@@ -753,11 +753,23 @@ priv fn qv2_toolchain_for(identity: blood.emit.BinaryIdentity, native_comptime: 
 /// `identity.comptime` is also folded into `qv2_toolchain` and into `expand`/`emit`/`bake`, so
 /// edits to `compiler/llvm/*` move those modes while leaving default-VM caches intact.
 priv fn qv2_domains(identity: blood.emit.BinaryIdentity, target: str) -> blood.query.StageDomains {
-    qv2_domains_for(identity, target, !(blood.comptime.comptime_mode() is blood.comptime.Mode.Vm))
+    qv2_domains_for_ptr(identity, target, !(blood.comptime.comptime_mode() is blood.comptime.Mode.Vm), Option<compiler.PtrWidth>.None)
 }
 
 priv fn qv2_domains_for(identity: blood.emit.BinaryIdentity, target: str, native_comptime: bool) -> blood.query.StageDomains {
-    let options = blood_core.digest("b2.drive.target.v1", std.bytes.of_str(target))
+    qv2_domains_for_ptr(identity, target, native_comptime, Option<compiler.PtrWidth>.None)
+}
+
+priv fn qv2_domains_for_ptr(identity: blood.emit.BinaryIdentity, target: str, native_comptime: bool, ptr_override: Option<compiler.PtrWidth>) -> blood.query.StageDomains {
+    let options = match ptr_override {
+        Option.None => blood_core.digest("b2.drive.target.v1", std.bytes.of_str(target))
+        Option.Some(w) => {
+            let ob: Vec<u8> = []
+            bind.Pack.pack(target, mut ob.items)
+            bind.Pack.pack(w, mut ob.items)
+            blood_core.digest("b2.drive.target.v1", ob.view_of())
+        }
+    }
     let runtime = blood.query.as_digest(identity.query)
     let sig = blood.query.as_digest(blood.drive_core.StageId.digest(identity.stages.sig))
     let check = blood.query.as_digest(blood.drive_core.StageId.digest(identity.stages.check))
@@ -791,13 +803,24 @@ priv fn qv2_domains_for(identity: blood.emit.BinaryIdentity, target: str, native
 /// Emitter settings and native sources are observed by the host planner.
 /// A native-input build cannot reuse an incremental image (dev_stream).
 priv fn qv2_request(db: str, cmd: Command, identity: blood.emit.BinaryIdentity) -> blood.query.QueryRequest needs { std.os.Libc } {
+    qv2_request_for(db, cmd, identity, Option<compiler.PtrWidth>.None, false)
+}
+
+priv fn qv2_request_for(
+    db: str,
+    cmd: Command,
+    identity: blood.emit.BinaryIdentity,
+    ptr_override: Option<compiler.PtrWidth>,
+    external_backend: bool,
+) -> blood.query.QueryRequest needs { std.os.Libc } {
     let triple = qv2_target_triple(cmd)
-    let domains = qv2_domains(identity, triple)
+    let domains = qv2_domains_for_ptr(identity, triple, !(blood.comptime.comptime_mode() is blood.comptime.Mode.Vm), ptr_override)
     let mode = if blood.drive_core.env_text("BLOOD_QUERY_V2_COLD") == "1" { blood.query.CacheMode.Cold } else { blood.query.CacheMode.Incremental }
     let sync = if blood.drive_core.env_text("BLOOD_QUERY_V2_STRICT") == "1" { blood.query.SyncPolicy.StableCi } else { blood.query.SyncPolicy.LocalDev }
     let space = domains.check.space
     let params = Map.new<blood_core.InputKey, Vec<u8>>()
-    params.insert(blood.query.close_target_key(), blood_core.packed(blood.query.CloseTarget { dev_image: qv2_native(cmd, triple), triple }))
+    let dev_image = !external_backend && qv2_native(cmd, triple)
+    params.insert(blood.query.close_target_key(), blood_core.packed(blood.query.CloseTarget { dev_image, triple, ptr_width: ptr_override }))
     blood.query.QueryRequest {
         cache_dir: k2_cache_dir(db), parameters: params,
         mode,

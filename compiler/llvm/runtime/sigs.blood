@@ -83,8 +83,8 @@ priv fn rt_c_ty_str(ty: RtCTy, ptr: PtrWidth) -> str {
         RtCTy.NoAliasPtr => "noalias ptr"
         RtCTy.PtrReadOnly => "ptr readonly"
         RtCTy.PtrNoCapReadOnly => "ptr nocapture readonly"
-        RtCTy.Size => match ptr { PtrWidth.B64 => "i64", PtrWidth.B32 => "i32" }
-        RtCTy.AddrPtr => match ptr { PtrWidth.B64 => "i64", PtrWidth.B32 => "ptr" }
+        RtCTy.Size => match ptr { PtrWidth.B64 => "i64", PtrWidth.B32 | PtrWidth.B16 => "i32" }
+        RtCTy.AddrPtr => match ptr { PtrWidth.B64 => "i64", PtrWidth.B32 | PtrWidth.B16 => "ptr" }
         RtCTy.VarArgs => "..."
     }
 }
@@ -300,7 +300,7 @@ pub fn runtime_c_sig(symbol: str) -> Option<RtCSig> {
 pub fn runtime_c_sig_for(symbol: str, ptr: PtrWidth) -> Option<RtCSig> {
     match ptr {
         PtrWidth.B64 => runtime_c_sig(symbol)
-        PtrWidth.B32 => if c_rt_sig_index(symbol) is .Some(i) { .Some(C_RT_SIGS_32[i].clone()) } else { .None }
+        PtrWidth.B32 | PtrWidth.B16 => if c_rt_sig_index(symbol) is .Some(i) { .Some(C_RT_SIGS_32[i].clone()) } else { .None }
     }
 }
 
@@ -324,7 +324,7 @@ pub fn runtime_declaration(symbol: str) -> Option<str> {
 pub fn runtime_declaration_for(symbol: str, ptr: PtrWidth) -> Option<str> {
     match ptr {
         PtrWidth.B64 => runtime_declaration(symbol)
-        PtrWidth.B32 => if c_rt_sig_index(symbol) is .Some(i) { .Some(c_sig_decl(C_RT_SIGS_32[i])) } else { .None }
+        PtrWidth.B32 | PtrWidth.B16 => if c_rt_sig_index(symbol) is .Some(i) { .Some(c_sig_decl(C_RT_SIGS_32[i])) } else { .None }
     }
 }
 

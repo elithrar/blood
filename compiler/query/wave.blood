@@ -140,7 +140,7 @@ priv fn copy_parameters(request: QueryRequest) -> Map<blood_core.InputKey, Vec<u
     pinned.insert(comptime_mode_key(), blood_core.packed(blood.comptime.comptime_mode_stamp()))
     if pinned.get_view(close_target_key()) is .Some(raw) {
         let target = decode_answer<CloseTarget>(raw.view_of()) ?? fail QueryFault.Invalid
-        if HostTriple.from_triple(target.triple) is .Some(host) {
+        if HostTriple.from_triple_with_ptr(target.triple, target.ptr_width) is .Some(host) {
             pinned.insert(host_triple_key(), blood_core.packed(host))
         }
         pinned.insert(runtime_target_key(), blood_core.packed(target.runtime))
@@ -2749,7 +2749,7 @@ fn run_wave_seeded<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Cach
         .Some(raw) => {
             let decoded = (try blood_core.unpacked<CloseTarget>(raw.view_of())).ok()
             if move decoded is .Some(target) {
-                let bare = CloseTarget { triple: move target.triple, runtime: move target.runtime }
+                let bare = CloseTarget { triple: move target.triple, runtime: move target.runtime, ptr_width: target.ptr_width }
                 !target.dev_image && target.exports.len() == 0 && target.state is .None &&
                     blood_core.packed(bare).view_of() == raw.view_of()
             } else { false }

@@ -56,14 +56,16 @@ pub fn LockedDep.source(d: LockedDep) -> LockedSource {
     }
 }
 
-/// `package.lock`: schema version, optional root-manifest digest, and every resolved dependency in
-/// canonical `name` order. Both `schema_version` (default `1`) and `root_digest` (default `""`)
+/// `package.lock`: schema version, optional root-manifest digest, every resolved dependency in
+/// canonical `name` order, and optional locked external compiler backends (`backends`).
+/// `schema_version` (default `1`), `root_digest` (default `""`), and `backends` (default `[]`)
 /// are omitted on render when equal to their defaults so locks without them keep their bytes.
 @derive(Eq)
 pub struct PackageLock {
     schema_version: u64 = 1
     root_digest: str = ""
     deps: Vec<LockedDep> = []
+    backends: Vec<LockedDep> = []
 }
 
 /// One edge's requirement in the minimum-version fold: the floor `version` it accepts and the
@@ -179,7 +181,7 @@ priv fn lock_dep_value(tree: blood.Surface, id: blood.SurfaceExprId) -> LockedDe
 /// A `Lock { .. }` file.
 pub fn parse_package_lock(source: str) -> PackageLock fails { blood.Rejected, ManifestError } {
     let (tree, root) = blood.parse_data_expr(source)?
-    let fields = pkg_fields(tree, root, "Lock", ["schema_version", "root_digest", "deps"])?
+    let fields = pkg_fields(tree, root, "Lock", ["schema_version", "root_digest", "deps", "backends"])?
     let schema_version = lock_schema_version(tree, fields)?
     let root_digest = pkg_text_or(tree, fields, "root_digest", "")?
     if root_digest != "" && !pkg_pin_hash_ok(root_digest) {
@@ -190,7 +192,23 @@ pub fn parse_package_lock(source: str) -> PackageLock fails { blood.Rejected, Ma
     for d in deps {
         if !seen.insert_str_view(d.name) { fail ManifestError.LockRefused { dep: d.name.clone(), what: "duplicate dep entry" } }
     }
-    PackageLock { schema_version, root_digest, deps }
+    let backends: Vec<LockedDep> = [lock_dep_value(tree, it)? for it in pkg_list(tree, fields, "backends", "a list of LockedDep")?]
+    let seen_b = Set.new<str>()
+    for b in backends {
+        if !backend_target_name_ok(b.name) {
+            fail ManifestError.LockRefused { dep: b.name.clone(), what: "invalid external backend target name" }
+        }
+        if !seen_b.insert_str_view(b.name) {
+            fail ManifestError.LockRefused { dep: b.name.clone(), what: "duplicate backend entry" }
+        }
+        if b.test_only {
+            fail ManifestError.LockRefused { dep: b.name.clone(), what: "unexpected test_only on backend entry" }
+        }
+        if b.allow_callbacks.len() != 0u64 {
+            fail ManifestError.LockRefused { dep: b.name.clone(), what: "unexpected allow_callbacks on backend entry" }
+        }
+    }
+    PackageLock { schema_version, root_digest, deps, backends }
 }
 
 /// `s` as one manifest string literal: a quote, a backslash or a `$` reads back as itself.
@@ -251,18 +269,11 @@ priv fn lock_push_str_list(mut fields: Vec<str>, field: str, names: Vec<str>) {
     }
 }
 
-/// `lock` as the canonical multi-line `Lock { .. }` text `parse_package_lock` reads back: deps
-/// sorted by `name`, `caps` sorted, `deps` and `allow_callbacks` sorted and deduplicated, and
-/// every optional field omitted when equal to its default (`schema_version == 1`,
-/// `root_digest == ""`, `url == ""`, `version == ""`, `ref == ""`, `commit == ""`,
-/// `path == ""`, `deps == []`, `test_only == false`, `caps == []`, `allow_ffi == false`,
-/// `allow_callbacks == []`), plus `rev` when `commit != ""` and `rev` is empty or matches
-/// `commit`, so two writers of one lock produce one file.
-pub fn render_package_lock(lock: PackageLock) -> str {
-    let names = [d.name.clone() for d in lock.deps]
-    let deps = blood.permute<LockedDep>(lock.deps, blood.sort_order<str>(names))
+priv fn lock_render_dep_rows(entries: Vec<LockedDep>) -> Vec<str> {
+    let names = [d.name.clone() for d in entries]
+    let sorted = blood.permute<LockedDep>(entries, blood.sort_order<str>(names))
     let rows: Vec<str> = []
-    for d in deps {
+    for d in sorted {
         let fields: Vec<str> = ["      name: ${lock_quote(d.name)}"]
         lock_push_str(mut fields, "url", d.url)
         lock_push_str(mut fields, "version", d.version)
@@ -280,10 +291,28 @@ pub fn render_package_lock(lock: PackageLock) -> str {
         lock_push_str_list(mut fields, "allow_callbacks", d.allow_callbacks)
         rows.push("    LockedDep {\n${std.text.join(fields, "\n")}\n    }")
     }
+    rows
+}
+
+/// `lock` as the canonical multi-line `Lock { .. }` text `parse_package_lock` reads back: deps
+/// and optional backends sorted by `name`, `caps` sorted, `deps` and `allow_callbacks` sorted and
+/// deduplicated, and every optional field omitted when equal to its default (`schema_version == 1`,
+/// `root_digest == ""`, `backends == []`, `url == ""`, `version == ""`, `ref == ""`,
+/// `commit == ""`, `path == ""`, `deps == []`, `test_only == false`, `caps == []`,
+/// `allow_ffi == false`, `allow_callbacks == []`), plus `rev` when `commit != ""` and `rev` is
+/// empty or matches `commit`, so two writers of one lock produce one file.
+pub fn render_package_lock(lock: PackageLock) -> str {
+    let rows = lock_render_dep_rows(lock.deps)
     let ver_part = if lock.schema_version != LOCK_SCHEMA_VERSION { "  schema_version: ${lock.schema_version}\n" } else { "" }
     let digest_part = if lock.root_digest != "" { "  root_digest: ${lock_quote(lock.root_digest)}\n" } else { "" }
     let deps_part = if rows.len() == 0 { "  deps: []" } else { "  deps: [\n${std.text.join(rows, "\n")}\n  ]" }
-    "Lock {\n${ver_part}${digest_part}${deps_part}\n}\n"
+    let backends_part = if lock.backends.len() == 0 {
+        ""
+    } else {
+        let brows = lock_render_dep_rows(lock.backends)
+        "\n  backends: [\n${std.text.join(brows, "\n")}\n  ]"
+    }
+    "Lock {\n${ver_part}${digest_part}${deps_part}${backends_part}\n}\n"
 }
 
 /// `text` as a non-negative ASCII base-10 integer without leading zeros.
@@ -933,4 +962,110 @@ pub fn root_callbacks(root: PackageManifest, d: LockedDep) -> Vec<str> {
         first = false
     }
     lock_names_sorted(out)
+}
+
+/// Gate `lock.backends` against local `BackendSpec` declarations before trusting any locked
+/// external backend pin:
+/// - Every entry in `lock.backends` must match a declared external (`DepSource.Git` or
+///   `DepSource.Blood`) `BackendSpec` by `name`, with no duplicate names, no `test_only`, and no
+///   `allow_callbacks`.
+/// - Locked `caps` must fit within `spec.effective_caps()` and `allow_ffi` within `spec.allow_ffi`.
+/// - Source pins (`url`, `path`, `ref`/`tag`/`branch`/`rev`/`commit`, `version`, `hash`) must
+///   match the manifest declaration (same rules as `validate_locked_deps`).
+/// - Every declared external `BackendSpec` must have a locked entry in `lock.backends`.
+pub fn validate_locked_backends(specs: Vec<BackendSpec>, lock: PackageLock) -> () fails { ManifestError } {
+    let seen = Set.new<str>()
+    for d in lock.backends {
+        if !backend_target_name_ok(d.name) {
+            fail ManifestError.LockRefused { dep: d.name.clone(), what: "invalid external backend target name" }
+        }
+        if !seen.insert_str_view(d.name) {
+            fail ManifestError.LockRefused { dep: d.name.clone(), what: "duplicate backend entry" }
+        }
+        if d.test_only {
+            fail ManifestError.LockRefused { dep: d.name.clone(), what: "unexpected test_only on backend entry" }
+        }
+        if d.allow_callbacks.len() != 0u64 {
+            fail ManifestError.LockRefused { dep: d.name.clone(), what: "unexpected allow_callbacks on backend entry" }
+        }
+        let matched = false
+        for spec in specs {
+            if spec.name != d.name { continue }
+            if !spec.source.is_external() {
+                fail ManifestError.LockRefused { dep: d.name.clone(), what: "locked backend entry for local backend" }
+            }
+            matched = true
+            let allowed_caps = spec.effective_caps()
+            let missing_caps_raw: Vec<Cap> = [c for c in d.caps if !allowed_caps.contains(c)]
+            if missing_caps_raw.len() != 0 {
+                let missing_caps = lock_caps_merge(missing_caps_raw, [])
+                let words = std.text.join([pkg_cap_word(c) for c in missing_caps], ", ")
+                fail ManifestError.LockRefused { dep: d.name.clone(), what: "${pkg_cap_noun(missing_caps.len())} ${words}" }
+            }
+            if d.allow_ffi && !spec.allow_ffi {
+                fail ManifestError.LockRefused { dep: d.name.clone(), what: "allow_ffi" }
+            }
+            match spec.source {
+                DepSource.Blood => {
+                    match d.source() {
+                        LockedSource.Pinned => fail ManifestError.LockRefused { dep: d.name.clone(), what: "the url" }
+                        LockedSource.Git { .. } => ()
+                    }
+                    if d.path != "pkg/${spec.name}" || !pkg_git_path_confined(d.path) {
+                        fail ManifestError.LockRefused { dep: d.name.clone(), what: "the path" }
+                    }
+                    let want_ref = "refs/tags/v${blood.BLOOD_VERSION}"
+                    if d.ref != want_ref {
+                        fail ManifestError.LockRefused { dep: d.name.clone(), what: "the ref pin (expected ${want_ref} for toolchain ${blood.BLOOD_VERSION}; run blood pkg update)" }
+                    }
+                    if !pkg_commit_sha_ok(d.rev) {
+                        fail ManifestError.LockRefused { dep: d.name.clone(), what: "the rev pin" }
+                    }
+                    if d.commit != "" && d.commit != d.rev {
+                        fail ManifestError.LockRefused { dep: d.name.clone(), what: "the commit pin" }
+                    }
+                }
+                DepSource.Git { url, rev, tag, branch, version, hash, path } => {
+                    match d.source() {
+                        LockedSource.Git { url: locked_url } => {
+                            if url != "" && url != locked_url { fail ManifestError.LockRefused { dep: d.name.clone(), what: "the url" } }
+                        }
+                        LockedSource.Pinned => {
+                            if url != "" { fail ManifestError.LockRefused { dep: d.name.clone(), what: "the url" } }
+                        }
+                    }
+                    if path != d.path { fail ManifestError.LockRefused { dep: d.name.clone(), what: "the path" } }
+                    let selectors: u64 = (if rev != "" { 1u64 } else { 0u64 }) + (if tag != "" { 1u64 } else { 0u64 }) + (if branch != "" { 1u64 } else { 0u64 })
+                    if selectors > 1u64 { fail ManifestError.LockRefused { dep: d.name.clone(), what: "at most one of rev, tag, or branch" } }
+                    if tag != "" {
+                        if url == "" { fail ManifestError.LockRefused { dep: d.name.clone(), what: "tag requires url" } }
+                        if d.ref != "refs/tags/${tag}" { fail ManifestError.LockRefused { dep: d.name.clone(), what: "the ref pin" } }
+                        if !pkg_commit_sha_ok(d.rev) { fail ManifestError.LockRefused { dep: d.name.clone(), what: "the rev pin" } }
+                        if d.commit != "" && d.commit != d.rev { fail ManifestError.LockRefused { dep: d.name.clone(), what: "the commit pin" } }
+                    } else if branch != "" {
+                        if url == "" { fail ManifestError.LockRefused { dep: d.name.clone(), what: "branch requires url" } }
+                        if branch == "HEAD" || !pkg_git_ref_name_ok(branch) { fail ManifestError.LockRefused { dep: d.name.clone(), what: "a valid Git branch name" } }
+                        if d.ref != "refs/heads/${branch}" { fail ManifestError.LockRefused { dep: d.name.clone(), what: "the ref pin" } }
+                        if !pkg_commit_sha_ok(d.rev) { fail ManifestError.LockRefused { dep: d.name.clone(), what: "the rev pin" } }
+                        if d.commit != "" && d.commit != d.rev { fail ManifestError.LockRefused { dep: d.name.clone(), what: "the commit pin" } }
+                    } else if rev != "" {
+                        if d.ref != "" { fail ManifestError.LockRefused { dep: d.name.clone(), what: "unexpected ref on rev-pinned backend" } }
+                        if pkg_commit_sha_ok(rev) && d.commit != "" && d.commit != rev { fail ManifestError.LockRefused { dep: d.name.clone(), what: "the commit pin" } }
+                    }
+                    lock_check_pins(d, rev, version, hash)?
+                }
+                DepSource.Path { .. } | DepSource.Workspace => ()
+            }
+        }
+        if !matched {
+            fail ManifestError.LockRefused { dep: d.name.clone(), what: "backend is not declared in package.blood or workspace.blood" }
+        }
+    }
+    for spec in specs {
+        if !spec.source.is_external() { continue }
+        let held: bool = for d in lock.backends { if d.name == spec.name { break true } } else { false }
+        if !held {
+            fail ManifestError.LockRefused { dep: spec.name.clone(), what: "the backend has no locked entry" }
+        }
+    }
 }

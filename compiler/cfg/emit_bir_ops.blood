@@ -385,10 +385,11 @@ priv fn intrinsic_arity_ok(row: blood.intrinsics.IntrinsicId, args: Vec<Arg>) ->
 }
 
 /// Shared for one function. Calls can use the 64-bit memo before any layout query;
-/// only size_of and align_of need a second layout at 32 bits.
+/// `size_of` and `align_of` check 64-bit, 32-bit, and 16-bit pointer layouts before folding.
 pub struct LayoutMemos {
     m64: Option<compiler.AbiMemo> = .None
     m32: Option<compiler.AbiMemo> = .None
+    m16: Option<compiler.AbiMemo> = .None
 }
 
 priv fn write_layout(m: compiler.BirModule, mut slot: Option<compiler.AbiMemo>, ptr: compiler.PtrWidth, ty: u32) -> compiler.TypeLayout fails { WriteGap } {
@@ -396,6 +397,13 @@ priv fn write_layout(m: compiler.BirModule, mut slot: Option<compiler.AbiMemo>, 
     let layout = compiler.type_layout(m, mut memo, ty)
     slot = .Some(move memo)
     layout ?? fail WriteGap.Shape
+}
+
+priv fn write_layout_opt(m: compiler.BirModule, mut slot: Option<compiler.AbiMemo>, ptr: compiler.PtrWidth, ty: u32) -> Option<compiler.TypeLayout> {
+    let memo = std.mem.take(mut slot) ?? compiler.abi_memo_at(m, ptr)
+    let layout = compiler.type_layout(m, mut memo, ty)
+    slot = .Some(move memo)
+    layout
 }
 
 /// First struct type in `env.module` that fits inside the fixed 512-byte, 16-aligned

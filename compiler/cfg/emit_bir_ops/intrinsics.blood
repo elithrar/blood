@@ -109,10 +109,15 @@ priv fn write_meta_intrinsic(env: WriteEnv, dst: u32, row: blood.intrinsics.Intr
             let ty = env.types[index]
             let l64 = write_layout(env.module, mut memo.m64, .B64, ty)?
             let l32 = write_layout(env.module, mut memo.m32, .B32, ty)?
+            let l16 = write_layout_opt(env.module, mut memo.m16, .B16, ty)
             let is_size = row is blood.intrinsics.IntrinsicId.SizeOf
             let v64 = if is_size { l64.size } else { l64.align }
             let v32 = if is_size { l32.size } else { l32.align }
-            if v64 == v32 {
+            let b16_same = match l16 {
+                Option.Some(tl16) => (if is_size { tl16.size } else { tl16.align }) == v64
+                Option.None => false
+            }
+            if v64 == v32 && b16_same {
                 compiler.BirOp.Const { dst, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U64, bits: v64 } }
             } else {
                 compiler.BirOp.TypeSize { dst, ty, query: if is_size { compiler.LayoutQuery.Size } else { compiler.LayoutQuery.Align } }

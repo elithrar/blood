@@ -313,7 +313,7 @@ priv fn bare_close_target_params(base_params: Map<blood_core.InputKey, Vec<u8>>)
     let raw = base_params.get_view(key) ?? return .None
     let target = blood_core.unpacked<CloseTarget>(raw.view_of()) ?? return .None
     let dev_image = target.dev_image
-    let bare_bytes = blood_core.packed(CloseTarget { triple: move target.triple, runtime: move target.runtime })
+    let bare_bytes = blood_core.packed(CloseTarget { triple: move target.triple, runtime: move target.runtime, ptr_width: target.ptr_width })
     if std.bytes.eq(bare_bytes.view_of(), raw.view_of()) { return .None }
     let params = base_params.clone()
     params.insert(key, move bare_bytes)

@@ -103,3 +103,61 @@ test "@repr(C, union) resolves with no new keyword, survives the codec, prints b
         assert repr_rejects("namespace t; $s")
     }
 }
+
+test "@backend pass-through attributes resolve on fn/const/struct/enum, survive codec and print, and refuse invalid forms" {
+    let fn_def = repr_def("namespace t; @backend(section: \"xdp\", helper: 5, sfr: 0x90, offset: -4, naked) @backend(\"extra\", flag: false) pub fn f() -> u8 { 1u8 }")?
+    assert fn_def.backend_attrs.len() == 2u64
+    assert fn_def.backend_attrs[0].args.len() == 5u64
+    assert fn_def.backend_attrs[0].args[0] == blood.BackendAttrArg { key: "section", value: blood.BackendAttrValue.Str { value: "xdp" } }
+    assert fn_def.backend_attrs[0].args[1] == blood.BackendAttrArg { key: "helper", value: blood.BackendAttrValue.Int { value: 5i64 } }
+    assert fn_def.backend_attrs[0].args[2] == blood.BackendAttrArg { key: "sfr", value: blood.BackendAttrValue.Int { value: 0x90i64 } }
+    assert fn_def.backend_attrs[0].args[3] == blood.BackendAttrArg { key: "offset", value: blood.BackendAttrValue.Int { value: -4i64 } }
+    assert fn_def.backend_attrs[0].args[4] == blood.BackendAttrArg { key: "naked", value: blood.BackendAttrValue.Bool { value: true } }
+    assert fn_def.backend_attrs[1].args[0] == blood.BackendAttrArg { key: "", value: blood.BackendAttrValue.Str { value: "extra" } }
+    assert fn_def.backend_attrs[1].args[1] == blood.BackendAttrArg { key: "flag", value: blood.BackendAttrValue.Bool { value: false } }
+
+    // Codec round-trip + O(1) trailer detection + print round-trip on fn, const, struct, enum.
+    let items: Vec<(str, str)> = [
+        ("@backend(section: \"xdp\", interrupt: 1) pub fn f() -> u8 { 1u8 }", "t.f"),
+        ("@backend(section: \"license\", align: 16) const C: u8 = 7u8", "t.C"),
+        ("@backend(packed, bank: 2) struct S { a: u8 }", "t.S"),
+        ("@backend(dense) enum E { A, B }", "t.E"),
+    ]
+    for (src, qname) in items {
+        let d = repr_def("namespace t; $src")?
+        let bytes = blood.codec.encode(d.clone())?
+        assert blood.codec.has_backend_attrs_tail(bytes.view_of())
+        let back = blood.codec.decode(bytes.view_of())?
+        assert back.backend_attrs == d.backend_attrs
+        assert blood.codec.encode(back)? == bytes
+        let printed = blood.print.print(d, blood.Presentation { name: qname.clone(), docs: "", locals: [], slots: [] })?.text
+        assert printed.contains("@backend(")
+        assert blood.codec.encode(repr_def("namespace t; $printed")?)? == bytes
+    }
+
+    // Plain unannotated definitions stay tail-free (`has_backend_attrs_tail == false`).
+    let plain_bytes = blood.codec.encode(repr_def("namespace t; pub fn f() -> u8 { 1u8 }")?)?
+    assert !blood.codec.has_backend_attrs_tail(plain_bytes.view_of())
+
+    // Editing @backend changes both stem and iface_stem on functions and full stem on consts.
+    let f_plain = blood.codec.decode(plain_bytes.view_of())?
+    let f_a = blood.codec.decode(blood.codec.encode(repr_def("namespace t; @backend(section: \"xdp\") pub fn f() -> u8 { 1u8 }")?)?.view_of())?
+    let f_b = blood.codec.decode(blood.codec.encode(repr_def("namespace t; @backend(section: \"tc\") pub fn f() -> u8 { 1u8 }")?)?.view_of())?
+    assert f_a.iface_stem != f_plain.iface_stem && f_a.iface_stem != f_b.iface_stem
+    assert f_a.stem != f_plain.stem && f_a.stem != f_b.stem
+
+    // Refusals: empty @backend(), duplicate key in one @backend, and disallowed item kinds (trait, service).
+    for bad in [
+        "@backend() pub fn f() -> u8 { 1u8 }",
+        "@backend(a: 1, a: 2) pub fn f() -> u8 { 1u8 }",
+        "@backend(a.b) pub fn f() -> u8 { 1u8 }",
+        "@backend(section: \"x\") trait T { fn m(self: Self) -> u8; }",
+        "@backend(section: \"x\") service S { fn op() -> u8; }",
+    ] {
+        assert try { let _ = repr_def("namespace t; $bad")?; false } catch {
+            blood.Rejected { .. } => true
+            blood.Unsupported { .. } => false
+        }
+    }
+}
+

@@ -1184,3 +1184,91 @@ test "lock_grant_hint and validate_locked_deps report missing capabilities sorte
     let wide = PackageLock { deps: [LockedDep { name: "log", url: "https://example.test/log.git", rev: "v1", hash: LOCK_H1, caps: [Cap.Stdio, Cap.Clock, Cap.Env] }] }
     assert lt_refusal(direct, wide) == "capabilities Clock, Stdio"
 }
+
+priv fn lt_backend_refusal(specs: Vec<BackendSpec>, lock: PackageLock) -> str needs { std.test.Asserts } {
+    try { validate_locked_backends(specs, lock)?; "none" } catch {
+        ManifestError.LockRefused { what, .. } => what.clone()
+        _ => { assert false; "other" }
+    }
+}
+
+test "PackageLock.backends renders canonically (omitted when empty) and validate_locked_backends enforces pins and ceilings" {
+    // Empty backends stays omitted from rendered lockfile text.
+    let empty_text = render_package_lock(PackageLock {})
+    assert !empty_text.contains("backends:")
+
+    // Hyphenated external backend target names render in canonical sorted order and round-trip.
+    let sha = "0123456789abcdef0123456789abcdef01234567"
+    let lock = PackageLock {
+        deps: [],
+        backends: [
+            LockedDep { name: "mcs-51", url: "https://example.test/mcs51.git", ref: "refs/tags/v0.1.0", rev: sha.clone(), commit: sha.clone(), hash: LOCK_H2, caps: [Cap.Stdio] },
+            LockedDep { name: "ebpf", url: "https://example.test/ebpf.git", rev: "v0.2.0", hash: LOCK_H1, caps: [Cap.Stdio] },
+        ],
+    }
+    let rendered = render_package_lock(lock.clone())
+    assert rendered.contains("backends: [")
+    let parsed = parse_package_lock(rendered.clone())?
+    assert parsed.backends.len() == 2u64
+    assert parsed.backends[0].name == "ebpf" && parsed.backends[1].name == "mcs-51"
+    assert render_package_lock(parsed) == rendered
+
+    // Invalid backend lock shapes refused on parse: duplicate name, test_only, allow_callbacks.
+    assert try { let _ = parse_package_lock("Lock { deps: [], backends: [LockedDep { name: \"ebpf\", rev: \"v1\", hash: \"${LOCK_H1}\", test_only: true }] }\n")?; false } catch { ManifestError.LockRefused { .. } => true, _ => false }
+    assert try { let _ = parse_package_lock("Lock { deps: [], backends: [LockedDep { name: \"ebpf\", rev: \"v1\", hash: \"${LOCK_H1}\", allow_callbacks: [\"cb\"] }] }\n")?; false } catch { ManifestError.LockRefused { .. } => true, _ => false }
+    assert try { let _ = parse_package_lock("Lock { deps: [], backends: [LockedDep { name: \"ebpf\", rev: \"v1\", hash: \"${LOCK_H1}\" }, LockedDep { name: \"ebpf\", rev: \"v1\", hash: \"${LOCK_H2}\" }] }\n")?; false } catch { ManifestError.LockRefused { .. } => true, _ => false }
+
+    // validate_locked_backends happy path (local .Path ignored, external .Git verified).
+    let specs: Vec<BackendSpec> = [
+        BackendSpec { name: "local51", source: DepSource.Path { path: "../mcs51" } },
+        BackendSpec { name: "mcs-51", source: DepSource.Git { url: "https://example.test/mcs51.git", tag: "v0.1.0" } },
+        BackendSpec { name: "ebpf", source: DepSource.Git { url: "https://example.test/ebpf.git", rev: "v0.2.0", hash: LOCK_H1 } },
+    ]
+    assert lt_backend_refusal(specs.clone(), lock.clone()) == "none"
+
+    // Missing locked entry for declared external backend is refused.
+    assert lt_backend_refusal(specs.clone(), PackageLock { backends: [lock.backends[1].clone()] }) == "the backend has no locked entry"
+
+    // Extra undeclared entry in lock.backends is refused.
+    assert lt_backend_refusal([specs[2].clone()], lock.clone()).contains("not declared")
+
+    // Capability widening beyond default [.Stdio] is refused.
+    let wide_b = PackageLock { backends: [
+        LockedDep { name: "ebpf", url: "https://example.test/ebpf.git", rev: "v0.2.0", hash: LOCK_H1, caps: [Cap.Stdio, Cap.Fs] },
+    ] }
+    assert lt_backend_refusal([specs[2].clone()], wide_b) == "capability Fs"
+
+    // Unapproved allow_ffi is refused.
+    let ffi_b = PackageLock { backends: [
+        LockedDep { name: "ebpf", url: "https://example.test/ebpf.git", rev: "v0.2.0", hash: LOCK_H1, allow_ffi: true },
+    ] }
+    assert lt_backend_refusal([specs[2].clone()], ffi_b) == "allow_ffi"
+
+    // URL, hash, and tag ref mismatches are refused.
+    let bad_url = PackageLock { backends: [
+        LockedDep { name: "ebpf", url: "https://evil.test/ebpf.git", rev: "v0.2.0", hash: LOCK_H1, caps: [Cap.Stdio] },
+    ] }
+    assert lt_backend_refusal([specs[2].clone()], bad_url) == "the url"
+    let bad_hash = PackageLock { backends: [
+        LockedDep { name: "ebpf", url: "https://example.test/ebpf.git", rev: "v0.2.0", hash: LOCK_H2, caps: [Cap.Stdio] },
+    ] }
+    assert lt_backend_refusal([specs[2].clone()], bad_hash) == "the hash pin"
+    let bad_ref = PackageLock { backends: [
+        LockedDep { name: "mcs-51", url: "https://example.test/mcs51.git", ref: "refs/tags/v0.9.9", rev: sha.clone(), commit: sha.clone(), hash: LOCK_H2, caps: [Cap.Stdio] },
+    ] }
+    assert lt_backend_refusal([specs[1].clone()], bad_ref) == "the ref pin"
+
+    // Locked entry claiming a local .Path backend is refused.
+    let local_locked = PackageLock { backends: [
+        LockedDep { name: "local51", rev: "v1", hash: LOCK_H1 },
+    ] }
+    assert lt_backend_refusal([specs[0].clone()], local_locked).contains("local backend")
+
+    // Tampered DepSource.Blood path (redirecting pkg/ebpf -> pkg/other) is refused.
+    let official_spec = BackendSpec { name: "ebpf", source: DepSource.Blood }
+    let bad_official_path = PackageLock { backends: [
+        LockedDep { name: "ebpf", url: "https://github.com/blood-lang/blood.git", ref: "refs/tags/v${blood.BLOOD_VERSION}", rev: sha.clone(), commit: sha.clone(), hash: LOCK_H1, path: "pkg/other", caps: [Cap.Stdio] },
+    ] }
+    assert lt_backend_refusal([official_spec], bad_official_path) == "the path"
+}
+

@@ -228,4 +228,160 @@ test "external_backend_validate_flags, external_backend_resolve_out, and layout 
         capabilities: backend_sdk.BackendCapabilities { exe: true },
     }
     assert external_backend_layout_triple(desc64) == blood.drive_core.host_target_triple()
+    assert external_backend_ptr_width(desc) == Option<compiler.PtrWidth>.Some(compiler.PtrWidth.B16)
+    assert external_backend_ptr_width(desc64) is Option.None
 }
+
+test "backend_spec_cacheable gates receipt and describe caching strictly to pure Stdio-only non-FFI backends" {
+    assert backend_spec_cacheable(bt_sample_spec())
+    assert backend_spec_cacheable(blood.drive_core.BackendSpec {
+        name: "pure",
+        source: blood.drive_core.DepSource.Path { path: "../p" },
+        caps: Option.Some([blood.drive_core.Cap.Stdio]),
+    })
+    assert !backend_spec_cacheable(blood.drive_core.BackendSpec {
+        name: "fs_b",
+        source: blood.drive_core.DepSource.Path { path: "../p" },
+        caps: Option.Some([blood.drive_core.Cap.Stdio, blood.drive_core.Cap.Fs]),
+    })
+    assert !backend_spec_cacheable(blood.drive_core.BackendSpec {
+        name: "ffi_b",
+        source: blood.drive_core.DepSource.Path { path: "../p" },
+        allow_ffi: true,
+    })
+}
+
+test "ExternalBuildReceipt round-trips through authenticated envelope and rejects tampering or key mismatch" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Snapshot } {
+        let dir = std.os.temp_dir(std.sys.temp_dir(), "blood-ext-rcpt")?
+        defer { let _ = try std.os.remove_all(dir) }
+
+        let no_prog: Option<backend_sdk.IrProgram> = Option.None
+        let k1 = external_backend_receipt_key(ExternalReceiptSpec { ext_name: "mcs51", tree_hash: "aaaa", entry: "demo.main", emit_format: "bin", opt_level: "" }, no_prog, [])
+        let k2 = external_backend_receipt_key(ExternalReceiptSpec { ext_name: "mcs51", tree_hash: "bbbb", entry: "demo.main", emit_format: "bin", opt_level: "" }, no_prog, [])
+        let k3 = external_backend_receipt_key(ExternalReceiptSpec { ext_name: "mcs51", tree_hash: "aaaa", entry: "demo.main", emit_format: "hex", opt_level: "" }, no_prog, [])
+        let k4 = external_backend_receipt_key(ExternalReceiptSpec { ext_name: "mcs51", tree_hash: "aaaa", entry: "demo.main", emit_format: "bin", opt_level: "s" }, no_prog, [])
+        assert k1.len() == 64u64 && k1 != k2 && k1 != k3 && k1 != k4
+
+        let rec = ExternalBuildReceipt {
+            protocol_version: backend_sdk.PROTOCOL_VERSION,
+            ir_schema_version: backend_sdk.IR_SCHEMA_VERSION,
+            receipt_key: k1.clone(),
+            backend_name: "mcs51",
+            emit_format: "bin",
+            opt_level: "",
+            code_bytes: 4u64,
+            data_bytes: 1u64,
+            summary: "4 ROM bytes",
+            diagnostics: [],
+            artifacts: [
+                backend_sdk.Artifact { suffix: "", bytes: [0x02u8, 0x00u8, 0x03u8, 0x22u8] },
+                backend_sdk.Artifact { suffix: ".map", bytes: std.bytes.of_str("; map\n") },
+            ],
+        }
+        external_backend_save_receipt(dir, k1, rec)
+        let loaded = external_backend_load_receipt(dir, k1)
+        assert loaded is Option.Some(r) && r.code_bytes == 4u64 && r.artifacts.len() == 2u64
+        assert external_backend_load_receipt(dir, k2) is Option.None
+
+        // Corrupting a single byte inside the stored receipt envelope fails closed.
+        let rpath = "$dir/backends/receipts/$k1"
+        let raw = std.sys.Fs.read(rpath)?
+        let last = raw.len() - 1u64
+        raw[last] = raw[last] ^ 0xffu8
+        let _ = std.sys.Fs.write_atomic(rpath, raw.view_of())?
+        assert external_backend_load_receipt(dir, k1) is Option.None
+
+        // Tampering with an unsafe path-traversal suffix inside a receipt is rejected.
+        let evil = ExternalBuildReceipt {
+            protocol_version: backend_sdk.PROTOCOL_VERSION,
+            ir_schema_version: backend_sdk.IR_SCHEMA_VERSION,
+            receipt_key: k3.clone(),
+            backend_name: "mcs51",
+            emit_format: "hex",
+            opt_level: "",
+            code_bytes: 1u64,
+            data_bytes: 0u64,
+            summary: "",
+            diagnostics: [],
+            artifacts: [
+                backend_sdk.Artifact { suffix: "", bytes: [0u8] },
+                backend_sdk.Artifact { suffix: "/../escape", bytes: [1u8] },
+            ],
+        }
+        external_backend_save_receipt(dir, k3, evil)
+        assert external_backend_load_receipt(dir, k3) is Option.None
+
+        // Receipts containing Error diagnostics are never replayed.
+        let err_rcpt = ExternalBuildReceipt {
+            protocol_version: backend_sdk.PROTOCOL_VERSION,
+            ir_schema_version: backend_sdk.IR_SCHEMA_VERSION,
+            receipt_key: k4.clone(),
+            backend_name: "mcs51",
+            emit_format: "bin",
+            opt_level: "s",
+            code_bytes: 1u64,
+            data_bytes: 0u64,
+            summary: "",
+            diagnostics: [backend_sdk.error_diag("bad op")],
+            artifacts: [backend_sdk.Artifact { suffix: "", bytes: [0u8] }],
+        }
+        external_backend_save_receipt(dir, k4, err_rcpt)
+        assert external_backend_load_receipt(dir, k4) is Option.None
+
+        // Empty default_ext falls back to supported_formats[0] rather than hardcoded "bin".
+        let elf_desc = backend_sdk.TargetDescriptor {
+            name: "myelf",
+            summary: "custom elf",
+            ptr_bits: 32u8,
+            default_ext: "",
+            supported_formats: ["elf"],
+        }
+        assert match external_backend_resolve_out("demo.main", "out_exe", elf_desc) {
+            .Ok((p, fmt)) => p == "out_exe" && fmt == "elf"
+            .Err(_) => false
+        }
+    }
+}
+
+test "backend_tree_digest_hex invalidates when transitive local Path dep or FFI C source changes" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Snapshot } {
+        let dir = std.os.temp_dir(std.sys.temp_dir(), "blood-ext-tree")?
+        defer { let _ = try std.os.remove_all(dir) }
+
+        let helper_dir = "$dir/isa_helper"
+        let bk_dir = "$dir/my_backend"
+        std.sys.Fs.make_dir_all(helper_dir)?
+        std.sys.Fs.make_dir_all(bk_dir)?
+        let _ = std.sys.Fs.write_atomic("$helper_dir/package.blood", std.bytes.of_str("Package {\n    name: \"isa_helper\"\n    caps: []\n}\n").view_of())?
+        let _ = std.sys.Fs.write_atomic("$helper_dir/lib.blood", std.bytes.of_str("namespace isa_helper;\npub fn op() -> u8 { 1u8 }\n").view_of())?
+        let _ = std.sys.Fs.write_atomic("$bk_dir/package.blood", std.bytes.of_str("Package {\n    name: \"my_backend\"\n    entry: \"my_backend.main\"\n    caps: [.Stdio]\n    deps: [Dep { name: \"isa_helper\", source: .Path { path: \"../isa_helper\" } }]\n}\n").view_of())?
+        let _ = std.sys.Fs.write_atomic("$bk_dir/main.blood", std.bytes.of_str("namespace my_backend;\npub fn main() -> u8 { 0u8 }\n").view_of())?
+        let _ = std.sys.Fs.write_atomic("$bk_dir/shim.c", std.bytes.of_str("int x = 1;\n").view_of())?
+
+        let disk = blood.drive_core.system_disk()
+        let mf = blood.drive_core.pkg_read_package(mut disk, "$bk_dir/package.blood")?
+        let deps = match backend_collect_local_deps(mut disk, dir, bk_dir, mf, Option.None) {
+            .Ok(ds) => ds
+            .Err(_) => { assert false; return }
+        }
+        assert deps.len() == 1u64 && deps[0].name == "isa_helper"
+
+        let id = blood.emit.BinaryIdentity.from_bytes([1u8, 2u8, 3u8], "")?
+        let h1 = match backend_tree_digest_hex(bk_dir, deps.view_of(), Option.None, false, id) { .Ok(h) => h, .Err(_) => { assert false; return } }
+        let h_ffi1 = match backend_tree_digest_hex(bk_dir, deps.view_of(), Option.None, true, id) { .Ok(h) => h, .Err(_) => { assert false; return } }
+
+        // Editing the transitive local helper invalidates the digest.
+        let _ = std.sys.Fs.write_atomic("$helper_dir/lib.blood", std.bytes.of_str("namespace isa_helper;\npub fn op() -> u8 { 2u8 }\n").view_of())?
+        let h2 = match backend_tree_digest_hex(bk_dir, deps.view_of(), Option.None, false, id) { .Ok(h) => h, .Err(_) => { assert false; return } }
+        assert h1 != h2
+
+        // Editing a `.c` file invalidates the digest when `include_ffi == true` (and leaves pure digest unchanged).
+        let _ = std.sys.Fs.write_atomic("$bk_dir/shim.c", std.bytes.of_str("int x = 2;\n").view_of())?
+        let h3 = match backend_tree_digest_hex(bk_dir, deps.view_of(), Option.None, false, id) { .Ok(h) => h, .Err(_) => { assert false; return } }
+        let h_ffi2 = match backend_tree_digest_hex(bk_dir, deps.view_of(), Option.None, true, id) { .Ok(h) => h, .Err(_) => { assert false; return } }
+        assert h3 == h2
+        assert h_ffi1 != h_ffi2
+    }
+}
+

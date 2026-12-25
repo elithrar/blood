@@ -672,3 +672,58 @@ test "wrapper_niche and enum_niche cache only clean walks and skip cache on visi
     assert memo_w.visiting_hits > 0u64
     assert memo_w.wrapper_niches.get_cloned(3u32) is Option.None
 }
+
+test "PtrWidth.B16 lays out 2-byte pointers, 16-bit niches, and enforces 32 KiB max object size" {
+    assert ptr_bytes(PtrWidth.B16) == 2u64
+    assert ptr_bytes(PtrWidth.B32) == 4u64
+    assert ptr_bytes(PtrWidth.B64) == 8u64
+    assert max_type_bytes(PtrWidth.B16) == 0x7FFFu64
+
+    let m: BirModule = empty_module()
+    m.types.push(BirTypeNode.Scalar { scalar: BirScalar.U8 }) // 0: u8
+    m.types.push(BirTypeNode.View { elem: 0u32 })             // 1: view u8
+    m.types.push(BirTypeNode.Mut { elem: 0u32 })              // 2: mut u8
+    m.types.push(BirTypeNode.Fn { params: [], ret: 0u32 })    // 3: fn() -> u8
+    m.types.push(BirTypeNode.Array { elem: 0u32, len: 40000u32 }) // 4: [u8; 40000] (> 0x7FFF)
+    let c_pair = lp1_struct(mut m, [lp1_f("tag", 0u32, 0u32), lp1_f("p", 1u32, 0u32)], BirRepr.C { nopad: false }, 0u32)
+    let opt_ptr = lp1_enum(mut m, [lp1_v("Some", [lp1_f("v", 1u32, 0u32)]), lp1_v("None", Vec.new())], BirRepr.Default, 0u32)
+
+    let m16 = abi_memo_at(m, PtrWidth.B16)
+    let m32 = abi_memo_at(m, PtrWidth.B32)
+    let m64 = abi_memo_at(m, PtrWidth.B64)
+
+    let v16 = type_layout(m, mut m16, 1u32) ?? TypeLayout { size: 0, align: 0 }
+    let v32 = type_layout(m, mut m32, 1u32) ?? TypeLayout { size: 0, align: 0 }
+    let v64 = type_layout(m, mut m64, 1u32) ?? TypeLayout { size: 0, align: 0 }
+    assert v16.size == 2u64 && v16.align == 2u64
+    assert v32.size == 4u64 && v32.align == 4u64
+    assert v64.size == 8u64 && v64.align == 8u64
+
+    // Blood fn values carry a (code, env) pointer pair: 4B on 16-bit vs 8B on 32-bit vs 16B on 64-bit.
+    let fn16 = type_layout(m, mut m16, 3u32) ?? TypeLayout { size: 0, align: 0 }
+    let fn32 = type_layout(m, mut m32, 3u32) ?? TypeLayout { size: 0, align: 0 }
+    let fn64 = type_layout(m, mut m64, 3u32) ?? TypeLayout { size: 0, align: 0 }
+    assert fn16.size == 4u64 && fn16.align == 2u64
+    assert fn32.size == 8u64 && fn32.align == 4u64
+    assert fn64.size == 16u64 && fn64.align == 8u64
+
+    // @repr(C) struct { u8, view u8 }: 4B (align 2) on 16-bit vs 8B on 32-bit vs 16B on 64-bit.
+    let s16 = type_layout(m, mut m16, c_pair) ?? TypeLayout { size: 0, align: 0 }
+    let s32 = type_layout(m, mut m32, c_pair) ?? TypeLayout { size: 0, align: 0 }
+    let s64 = type_layout(m, mut m64, c_pair) ?? TypeLayout { size: 0, align: 0 }
+    assert s16.size == 4u64 && s16.align == 2u64
+    assert s32.size == 8u64 && s32.align == 4u64
+    assert s64.size == 16u64 && s64.align == 8u64
+
+    // Tagged Option<view u8> fits in 4B on 16-bit vs 8B on 32-bit vs 16B on 64-bit (or niche-packed to ptr size).
+    let o16 = type_layout(m, mut m16, opt_ptr) ?? TypeLayout { size: 0, align: 0 }
+    let o32 = type_layout(m, mut m32, opt_ptr) ?? TypeLayout { size: 0, align: 0 }
+    assert o16.size <= 4u64 && o16.align == 2u64
+    assert o32.size > o16.size
+
+    // 40000-byte array overflows 16-bit max_type_bytes (0x7FFF) while fitting on 32-bit.
+    assert type_layout(m, mut m16, 4u32) is Option.None
+    let big32 = type_layout(m, mut m32, 4u32) ?? TypeLayout { size: 0, align: 0 }
+    assert big32.size == 40000u64
+}
+

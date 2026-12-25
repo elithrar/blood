@@ -457,7 +457,11 @@ priv fn scalar_newtype(m: BirModule, memo: AbiMemo, ty: u32, depth: u32) -> Opti
         return Option<BirScalar>.None
     }
     if is_std_box_struct(s.fields, s.field_ranges, m.types) {
-        return Option<BirScalar>.Some(if memo.ptr is PtrWidth.B32 { BirScalar.U32 } else { BirScalar.U64 })
+        return Option<BirScalar>.Some(match memo.ptr {
+            PtrWidth.B64 => BirScalar.U64
+            PtrWidth.B32 => BirScalar.U32
+            PtrWidth.B16 => BirScalar.U16
+        })
     }
     let fty = s.fields[0].ty
     if fty.to_u64() >= m.types.len() { return Option<BirScalar>.None }

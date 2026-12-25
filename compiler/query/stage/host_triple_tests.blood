@@ -428,3 +428,36 @@ test "const_reject_linear_thunks handles multi-thunk batches when moving env on 
     let .Err(e_cell_last) = (try const_reject_linear_thunks(all, [c_ok, c_ok, c_cell], [req_ok.clone(), req_ok, req_cell])) else { assert false; return }
     assert e_cell_last.why is ExpandWhy.EvalGap { what } && what.contains("interior mutability")
 }
+
+test "HostTriple and CloseTarget support PtrWidth.B16 on wasm32-unknown-unknown and reject forged overrides" {
+    let b16_req = cutoff_request()
+    b16_req.parameters.insert(
+        close_target_key(),
+        blood_core.packed(CloseTarget { triple: "wasm32-unknown-unknown", ptr_width: .Some(compiler.PtrWidth.B16) }),
+    )
+    let b16_pinned = copy_parameters(b16_req)?
+    let b16_raw = b16_pinned.get_cloned(host_triple_key()) ?? fail NotFound {}
+    let b16 = decode_answer<HostTriple>(b16_raw.view_of())?
+    assert b16.triple == "wasm32-unknown-unknown"
+    assert b16.ptr_width is compiler.PtrWidth.B16
+    assert b16.valid()
+
+    // B16 override produces a distinct host_triple_key digest from default B32 wasm32.
+    let b32_req = cutoff_request()
+    b32_req.parameters.insert(close_target_key(), blood_core.packed(CloseTarget { triple: "wasm32-unknown-unknown" }))
+    let b32_raw = copy_parameters(b32_req)?.get_cloned(host_triple_key()) ?? fail NotFound {}
+    assert b16_raw != b32_raw
+
+    // Forged B16 override on a 64-bit host triple is refused cleanly.
+    assert HostTriple.from_triple_with_ptr("x86_64-unknown-linux-gnu", .Some(compiler.PtrWidth.B16)) is .None
+    assert HostTriple.from_triple_with_ptr("wasm32-unknown-unknown", .Some(compiler.PtrWidth.B64)) is .None
+    let forged = HostTriple {
+        triple: "x86_64-unknown-linux-gnu",
+        arch: compiler.TargetArch.X86_64,
+        os: compiler.TargetOsKind.Linux,
+        ptr_width: compiler.PtrWidth.B16,
+        endian: compiler.Endian.Little,
+    }
+    assert !forged.valid()
+}
+

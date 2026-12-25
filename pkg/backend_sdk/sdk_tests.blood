@@ -143,3 +143,70 @@ test "artifact_suffix_ok blocks path traversal and unsafe filenames" {
     assert !artifact_suffix_ok(".a\\b")
     assert !artifact_suffix_ok(".a..b")
 }
+
+test "IrAttr helpers, IrPlace.is_local, enums, and recursive consts round-trip over wire" {
+    let attrs: Vec<IrAttr> = [
+        IrAttr { args: [IrAttrArg { key: "section", value: IrAttrVal.Str { value: "xdp" } }] },
+        IrAttr { args: [
+            IrAttrArg { key: "sfr", value: IrAttrVal.Int { value: 0x90i64 } },
+            IrAttrArg { key: "map", value: IrAttrVal.Bool { value: true } },
+        ] },
+    ]
+    assert ir_attr_str(attrs.view_of(), "section") == Option<str>.Some("xdp")
+    assert ir_attr_str(attrs.view_of(), "missing") is Option.None
+    assert ir_attr_int(attrs.view_of(), "sfr") == Option<i64>.Some(0x90i64)
+    assert ir_attr_flag(attrs.view_of(), "map")
+    assert !ir_attr_flag(attrs.view_of(), "other")
+
+    let flat_place = IrPlace { slot: 0u32 }
+    assert flat_place.is_local()
+    let proj_place = IrPlace { slot: 0u32, projs: [IrProj.Field { field_idx: 1u32, field_ty: 1u32 }] }
+    assert !proj_place.is_local()
+
+    let prog = IrProgram {
+        ptr_bits: 16u8,
+        entry_name: "fw.main",
+        entry_fn: 0u32,
+        types: [IrType.Unit, IrType.Scalar { scalar: IrScalar.U8 }, IrType.Enum { id: 0u32 }],
+        structs: [IrStruct { id: 0u32, name: "Pkt", repr: IrRepr.C { nopad: false }, fields: [IrStructField { name: "len", ty: 1u32 }], attrs: attrs.clone() }],
+        enums: [IrEnum { id: 0u32, name: "Action", variants: [IrEnumVariant { name: "Drop" }, IrEnumVariant { name: "Pass", fields: [IrStructField { name: "code", ty: 1u32 }] }] }],
+        consts: [IrConst {
+            name: "LUT",
+            pkg: "fw",
+            short_name: "LUT",
+            symbol: "fw.LUT",
+            ty: 1u32,
+            value: IrConstValue.Array { elems: [IrConstValue.Int { scalar: IrScalar.U8, bits: 10u64 }, IrConstValue.Int { scalar: IrScalar.U8, bits: 20u64 }] },
+            bytes: [10u8, 20u8],
+            attrs: attrs.clone(),
+        }],
+        functions: [IrFunction {
+            name: "fw.main",
+            pkg: "fw",
+            short_name: "main",
+            symbol: "fw.main",
+            is_entry: true,
+            params: [IrParam { name: "x", slot: 0u32, ty: 1u32, by_ref: true }],
+            ret_ty: 1u32,
+            locals: [IrLocal { id: 0u32, name: "x", ty: 1u32 }],
+            reg_types: [1u32, 1u32],
+            blocks: [IrBlock {
+                id: 0u32,
+                label: "entry",
+                insts: [
+                    IrInst.LoadPlace { dst: 0u32, place: proj_place },
+                    IrInst.Cast { dst: 1u32, src_ty: 1u32, dst_ty: 1u32, kind: IrCastKind.ZExt, src: 0u32 },
+                    IrInst.Call { dst: 1u32, callee: "fw.helper", args: [IrCallArg.ByValue { reg: 0u32 }, IrCallArg.ByPlace { place: flat_place }] },
+                ],
+                term: IrTerm.Return { value: 1u32 },
+            }],
+            attrs,
+        }],
+    }
+    let req_bytes = encode_request(WireRequest.Compile { req: CompileRequest { target: "echo8", entry: "fw.main", out_path: "a.bin", program: Option.Some(prog.clone()) } })
+    match decode_request(req_bytes.view_of())? {
+        WireRequest.Compile { req } => assert req.program == Option.Some(prog)
+        _ => assert false
+    }
+}
+

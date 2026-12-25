@@ -189,16 +189,16 @@ pub fn handle_ty() -> str {
 pub fn str_handle_ty(ptr: PtrWidth) -> str {
     match ptr {
         PtrWidth.B64 => "{ ptr, i64, i64 }"
-        PtrWidth.B32 => "{ ptr, i32, i64, i64 }"
+        PtrWidth.B32 | PtrWidth.B16 => "{ ptr, i32, i64, i64 }"
     }
 }
 
 pub fn str_len_idx(ptr: PtrWidth) -> u64 {
-    match ptr { PtrWidth.B64 => 1, PtrWidth.B32 => 2 }
+    match ptr { PtrWidth.B64 => 1, PtrWidth.B32 | PtrWidth.B16 => 2 }
 }
 
 pub fn str_cap_idx(ptr: PtrWidth) -> u64 {
-    match ptr { PtrWidth.B64 => 2, PtrWidth.B32 => 3 }
+    match ptr { PtrWidth.B64 => 2, PtrWidth.B32 | PtrWidth.B16 => 3 }
 }
 
 /// `ty`'s memory type: what a slot, a field of a struct, tuple, variant or array, a capture and a

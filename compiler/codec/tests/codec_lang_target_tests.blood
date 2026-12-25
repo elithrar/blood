@@ -168,3 +168,44 @@ test "a foreign op's @target mask is 1..=15 on the wire" {
         assert got == want
     }
 }
+
+test "a @backend trailer composes with @export and @lang, keeps non-zero end byte, and rejects truncation or trailing bytes" {
+    let decorated = lang_fn(false, "scope_unwind")
+    decorated.kind = match decorated.kind {
+        blood.DefKind.Fn { func } => blood.DefKind.Fn { func: blood.DefFn {
+            export_name: Option<str>.Some { value: "xdp_prog" }, ..func
+        } }
+        other => other
+    }
+    let plain_bytes = encode(decorated.clone())?
+    assert !has_backend_attrs_tail(plain_bytes.view_of())
+
+    decorated.backend_attrs = [
+        blood.BackendAttr { args: [
+            blood.BackendAttrArg { key: "section", value: blood.BackendAttrValue.Str { value: "xdp" } },
+            blood.BackendAttrArg { key: "helper", value: blood.BackendAttrValue.Int { value: 5i64 } },
+        ] },
+    ]
+    let with_b = encode(decorated.clone())?
+    assert has_backend_attrs_tail(with_b.view_of())
+    // Non-zero end sentinel preserves `fn_export_name` hydration fast-path (`canon[len-1] != 0u8`).
+    assert with_b[with_b.len() - 1u64] != 0u8
+    let back = decode(with_b.view_of())?
+    assert back.lang == "scope_unwind"
+    assert back.backend_attrs == decorated.backend_attrs
+    assert match back.kind {
+        blood.DefKind.Fn { func } => func.export_name == Option<str>.Some { value: "xdp_prog" }
+        _ => false
+    }
+    assert encode(back)? == with_b
+
+    // Every truncated prefix inside the @backend trailer fails Malformed.
+    for k: u64 in (plain_bytes.len() + 1u64)..with_b.len() {
+        assert try { let _ = decode(with_b.view_of()[0..k])?; false } catch { Malformed { .. } => true, Unsupported { .. } => false }
+    }
+    // Unexpected trailing byte after the @backend end sentinel fails Malformed.
+    let trailing = with_b.clone()
+    trailing.push(0x42u8)
+    assert try { let _ = decode(trailing.view_of())?; false } catch { Malformed { .. } => true, Unsupported { .. } => false }
+}
+

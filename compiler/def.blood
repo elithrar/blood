@@ -621,6 +621,32 @@ pub struct Def {
     /// The std item the compiler knows by this word (`@lang("rt_root")`), `""` for any other.
     /// Part of the definition's bytes (`codec` writes it after the kind), so it is hashed.
     lang: str = ""
+    /// Optional pass-through `@backend(...)` metadata attached to `fn`, `const`, `struct`, or
+    /// `enum` items for pluggable external backends (e.g. `@backend(section: "xdp")`,
+    /// `@backend(sfr: 0x90)`). Encoded via an optional codec trailer so unannotated definitions
+    /// keep identical bytes and edits invalidate incremental query caches.
+    backend_attrs: Vec<BackendAttr> = []
+}
+
+/// One literal value inside a `@backend(...)` attribute argument.
+@derive(std.Eq, bind.Pack)
+pub enum BackendAttrValue {
+    Bool { value: bool }
+    Int { value: i64 }
+    Str { value: str }
+}
+
+/// One key/value entry inside a `@backend(...)` attribute (`key == ""` for a positional literal).
+@derive(std.Eq, bind.Pack)
+pub struct BackendAttrArg {
+    pub key: str
+    pub value: BackendAttrValue
+}
+
+/// One pass-through `@backend(...)` attribute attached to a definition.
+@derive(std.Eq, bind.Pack)
+pub struct BackendAttr {
+    pub args: Vec<BackendAttrArg>
 }
 
 pub struct DeriveProvenance { trait_name: str, schema: str }

@@ -194,6 +194,12 @@ priv fn print_item_with(d: blood.Def, p: blood.Presentation, mut o: Out) fails {
         if !(d.kind is blood.DefKind.Fn || d.kind is blood.DefKind.Struct || d.kind is blood.DefKind.Enum) { fail print_gap(blood.Construct.Malformed, blood.Site.Whole) }
         put_str_attr("lang", d.lang, mut o)
     }
+    if d.backend_attrs.len() != 0 {
+        if !(d.kind is blood.DefKind.Fn || d.kind is blood.DefKind.Const || d.kind is blood.DefKind.Struct || d.kind is blood.DefKind.Enum) {
+            fail print_gap(blood.Construct.Malformed, blood.Site.Whole)
+        }
+        put_backend_attrs(d.backend_attrs, mut o)
+    }
     match d.kind {
         blood.DefKind.Struct { type_params, ownership, fields, repr, align, interior_mut, attrs, .. } => {
             put_copy_derive(ownership, mut o)
@@ -679,6 +685,32 @@ priv fn put_word_attr(name: str, word: str, mut o: Out) {
 
 priv fn put_str_attr(name: str, value: str, mut o: Out) {
     put_word_attr(name, quoted_item(value), mut o)
+}
+
+priv fn put_backend_attrs(attrs: Vec<blood.BackendAttr>, mut o: Out) {
+    for attr in attrs {
+        put(mut o, "${punct_text(blood.Punct.At)}backend${punct_text(blood.Punct.LParen)}")
+        for i in 0..attr.args.len() {
+            item_comma(i, mut o)
+            let arg = attr.args[i]
+            if arg.key != "" {
+                match arg.value {
+                    blood.BackendAttrValue.Bool { value: true } => put(mut o, arg.key)
+                    blood.BackendAttrValue.Bool { value: false } => put(mut o, "${arg.key}${punct_text(blood.Punct.Colon)} false")
+                    blood.BackendAttrValue.Int { value } => put(mut o, "${arg.key}${punct_text(blood.Punct.Colon)} $value")
+                    blood.BackendAttrValue.Str { value } => put(mut o, "${arg.key}${punct_text(blood.Punct.Colon)} ${quoted_item(value)}")
+                }
+            } else {
+                match arg.value {
+                    blood.BackendAttrValue.Bool { value } => put(mut o, if value { "true" } else { "false" })
+                    blood.BackendAttrValue.Int { value } => put(mut o, "$value")
+                    blood.BackendAttrValue.Str { value } => put(mut o, quoted_item(value))
+                }
+            }
+        }
+        put(mut o, punct_text(blood.Punct.RParen))
+        newline(mut o)
+    }
 }
 
 priv fn put_opt_ref_arg(d: blood.Def, p: blood.Presentation, key: str, opt: Option<std.meta.Def>, mut o: Out) fails { blood.Unsupported } {

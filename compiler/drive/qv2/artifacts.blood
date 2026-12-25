@@ -938,7 +938,12 @@ fn qv2_artifacts(
                 let closed_prog = try { cs.closed(root.product)? } catch {
                     why => fail HostRefusal { text: "${root.name}: ${qv2_query_fault_text(why)}" }
                 }
-                match project_closed_bundle_to_ir(closed_prog) {
+                let eff_ptr = external_backend_ptr_width(ext.desc) ?? (match compiler.target_from_triple(triple) {
+                    .Some(lt) => compiler.target_ptr_width(lt)
+                    .None => compiler.PtrWidth.B32
+                })
+                let proj_ctx = collect_ir_projection_context(mut cs, closed_prog, eff_ptr)
+                match project_closed_bundle_to_ir(closed_prog, proj_ctx) {
                     .Ok(ir) => Option.Some(ir)
                     .Err(why) => fail HostRefusal { text: why }
                 }
@@ -959,7 +964,19 @@ fn qv2_artifacts(
                 }
             }
             blood.drive_core.advance_span(mut prof, mut phase, .Emit)
-            let built_text = external_backend_emit(ext, move prog_opt, move src_units, entry, out, opt, env.inv.format, mut product.warnings)?
+            let cold_or_verify = blood.emit.emit_receipt_oracle(env.request.mode is blood.query.CacheMode.Cold)
+            let receipt_mode = if !ext.cacheable || cold_or_verify {
+                ExternalReceiptMode.Off
+            } else if (env.cache is ArtifactsCache.Scratch) || env.inv.frozen {
+                ExternalReceiptMode.ReadOnly
+            } else {
+                ExternalReceiptMode.ReadWrite
+            }
+            let (built_text, receipt_hit) = external_backend_emit(ext, move prog_opt, move src_units, entry, out, opt, env.inv.db, receipt_mode, env.inv.format, mut product.warnings)?
+            if receipt_hit {
+                blood.drive_core.RunProfile.add_emit(mut prof, blood.drive_core.EmitProfile { artifact_hit: true })
+                blood.drive_core.RunProfile.add_receipt_stats(mut prof, 1, 0, 0)
+            }
             return .Built { text: built_text }
         }
         // `--emit-ir` writes every closed unit's LLVM text through the bankless export path: the

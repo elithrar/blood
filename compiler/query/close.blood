@@ -31,10 +31,27 @@ pub struct CloseTarget {
     ffi_packages: Vec<str> = []
     /// The `--state-type` member whose layout ABI the image publishes, when a build asks.
     state: Option<blood_core.DefId> = Option<blood_core.DefId>.None
+    /// Optional pointer-width override for pluggable external backends (e.g. `PtrWidth.B16` over
+    /// `wasm32-unknown-unknown`). When `None`, pointer width follows `triple`.
+    ptr_width: Option<compiler.PtrWidth> = Option<compiler.PtrWidth>.None
+    /// Additional concrete `@backend(...)` function roots in the entry namespace (for example
+    /// hardware ISRs or secondary eBPF ELF sections) kept alive alongside `entry` during external
+    /// backend links without marking the link as a C library.
+    backend_roots: Vec<blood_core.DefId> = []
 }
 
 /// Whether this target closes library/export roots rather than one program or test entry.
 pub fn CloseTarget.library(t: CloseTarget) -> bool { t.exports.len() != 0 }
+
+/// Effective pointer width of `t`: `t.ptr_width` when explicitly overridden, else the profile
+/// width of `t.triple` (falling back to `B64` if unparsed).
+pub fn CloseTarget.resolved_ptr_width(t: CloseTarget) -> compiler.PtrWidth {
+    if t.ptr_width is .Some(w) { return w }
+    match compiler.target_from_triple(t.triple) {
+        .Some(llvm) => compiler.target_ptr_width(llvm)
+        .None => compiler.PtrWidth.B64
+    }
+}
 
 fn instance_target_key() -> blood_core.InputKey {
     blood_core.InputKey { subject: .Root(blood_core.digest("b2.query.instance-target.v1", b"runtime")), kind: .Environment }
@@ -341,7 +358,15 @@ priv fn close_restore_predecoded(mut pre: ClosePredecoded, mut cone: CloseCone) 
 fn link_members(roots: RootSpec, target: CloseTarget) -> Vec<blood_core.DefId> {
     if target.library() { return target.exports.clone() }
     match roots {
-        .Main { entry } => [as_id(entry)]
+        .Main { entry } => {
+            let main_id = as_id(entry)
+            if target.backend_roots.len() == 0 { return [main_id] }
+            let out: Vec<blood_core.DefId> = [main_id]
+            for br in target.backend_roots {
+                if br != main_id && !out.contains(br) { out.push(br) }
+            }
+            out
+        }
         .Tests { tests } => [as_id(lin) for lin in tests]
     }
 }
@@ -2553,6 +2578,11 @@ fn stage_link_with_budget<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
     if user_extra.len() != 0 {
         if primary_member is .Some(m) {
             summary_add_concrete(mut summaries, .Member { def: as_lineage(m) }, user_extra)
+        }
+    }
+    if !library && target.backend_roots.len() != 0 {
+        if primary_member is .Some(m) {
+            summary_add_concrete(mut summaries, .Member { def: as_lineage(m) }, target.backend_roots)
         }
     }
     let exports: Vec<blood.ingest.Lineage> = [as_lineage(id) for id in target.exports]

@@ -183,8 +183,7 @@ priv fn pinned_target_os_mask<R: blood_core.Reads>(mut ctx: R) -> u8 fails { blo
     let .Some(answer) = blood_core.Reads.observe(mut ctx, .Input(host_triple_key()))? else { return 255u8 }
     let .Ready(bytes) = answer else { fail blood_core.ReadFault.Inconsistent }
     let host = decode_answer<HostTriple>(bytes)?
-    let .Some(expected) = HostTriple.from_triple(host.triple) else { fail blood_core.ReadFault.Inconsistent }
-    if host != expected { fail blood_core.ReadFault.Inconsistent }
+    if !HostTriple.valid(host) { fail blood_core.ReadFault.Inconsistent }
     let .Some(llvm) = compiler.target_from_triple(host.triple) else { fail blood_core.ReadFault.Inconsistent }
     let bit = blood.target_os_bit(compiler.target_profile(llvm).os_tag())
     if bit != 0u8 { bit } else { 255u8 }

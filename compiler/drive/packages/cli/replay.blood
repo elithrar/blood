@@ -38,6 +38,13 @@ priv struct PkgLockDelta {
     priv removed: Vec<PkgDeltaEntryJson>
 }
 
+priv fn pkg_locked_backend_by_name(lock: blood.drive_core.PackageLock, name: view str) -> Option<blood.drive_core.LockedDep> {
+    for b in lock.backends {
+        if b.name == name { return Option.Some(b.clone()) }
+    }
+    Option.None
+}
+
 priv fn pkg_cli_diff_lock(prior: blood.drive_core.PackageLock, next: blood.drive_core.PackageLock) -> PkgLockDelta {
     let added: Vec<PkgDeltaEntryJson> = []
     let updated: Vec<PkgUpdateEntryJson> = []
@@ -61,6 +68,28 @@ priv fn pkg_cli_diff_lock(prior: blood.drive_core.PackageLock, next: blood.drive
     for old in prior.deps {
         if pkg_locked_by_name(next, old.name) is Option.None {
             removed.push(PkgDeltaEntryJson { name: old.name.clone(), version: old.version.clone(), rev: old.rev.clone() })
+        }
+    }
+    for b in next.backends {
+        let label = "backend:${b.name}"
+        match pkg_locked_backend_by_name(prior, b.name) {
+            Option.None => added.push(PkgDeltaEntryJson { name: label, version: b.version.clone(), rev: b.rev.clone() })
+            Option.Some(old) => {
+                if old.rev != b.rev || old.hash != b.hash || old.version != b.version {
+                    updated.push(PkgUpdateEntryJson {
+                        name: label,
+                        old_version: old.version.clone(),
+                        new_version: b.version.clone(),
+                        old_rev: old.rev.clone(),
+                        new_rev: b.rev.clone(),
+                    })
+                }
+            }
+        }
+    }
+    for old in prior.backends {
+        if pkg_locked_backend_by_name(next, old.name) is Option.None {
+            removed.push(PkgDeltaEntryJson { name: "backend:${old.name}", version: old.version.clone(), rev: old.rev.clone() })
         }
     }
     PkgLockDelta { added, updated, removed }

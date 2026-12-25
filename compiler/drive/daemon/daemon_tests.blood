@@ -137,6 +137,16 @@ test "daemon_wire: endpoint determinism, env allowlist, first-wins, eligibility,
         assert daemon_eligible(CliInvocation { cmd: .Build { entry: "a.main", out: "/tmp/o", dev: false, pgo: .Some(.Off) }, ..check_inv.clone() }, base_env.view_of()) is .None
         assert daemon_eligible(CliInvocation { cmd: .Build { entry: "a.main", out: "/tmp/o", dev: true, emit_ir: true }, ..check_inv.clone() }, base_env.view_of()) is .None
         assert daemon_eligible(CliInvocation { cmd: .Build { entry: "a.main", out: "/tmp/o", dev: true, pgo: .Some(.Off) }, ..check_inv.clone() }, base_env.view_of()) == .Some(h1.clone())
+        // External pluggable backend builds (both `--target <custom>` and `--backend <spec>`,
+        // including `dev: false`) are eligible for the resident daemon.
+        assert daemon_eligible(CliInvocation { cmd: .Build { entry: "a.main", out: "/tmp/o.bin", target: "mcs51", dev: false }, ..check_inv.clone() }, base_env.view_of()) == .Some(h1.clone())
+        assert daemon_eligible(CliInvocation { cmd: .Build { entry: "a.main", out: "/tmp/o.o", target: "ebpf", backend: .Some("../bk"), dev: false }, ..check_inv.clone() }, base_env.view_of()) == .Some(h1.clone())
+        assert daemon_eligible(CliInvocation { cmd: .Build { entry: "a.main", out: "/tmp/o.bin", target: "mcs51", dev: true }, ..check_inv.clone() }, base_env.view_of()) == .Some(h1.clone())
+        // Absolute BLOOD_BACKEND_SDK and BLOOD_PKG_CACHE are accepted & folded; relative paths fail closed.
+        assert daemon_env_digest(["PATH=/usr/bin", "BLOOD_BACKEND_SDK=/opt/blood/pkg/backend_sdk"]) is .Ok(_)
+        assert daemon_env_digest(["PATH=/usr/bin", "BLOOD_PKG_CACHE=/tmp/blood-pkg-cache"]) is .Ok(_)
+        assert daemon_env_digest(["PATH=/usr/bin", "BLOOD_BACKEND_SDK=pkg/backend_sdk"]) == .Err(.RelativePath { name: "BLOOD_BACKEND_SDK" })
+        assert daemon_env_digest(["PATH=/usr/bin", "BLOOD_PKG_CACHE=.blood/cache"]) == .Err(.RelativePath { name: "BLOOD_PKG_CACHE" })
         assert daemon_eligible(CliInvocation { cmd: .Show { names: ["a"] }, ..move check_inv }, base_env.view_of()) is .None
     }
 

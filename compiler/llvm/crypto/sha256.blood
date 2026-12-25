@@ -24,7 +24,7 @@ priv fn sha256_k_global() -> str {
 /// `sha256_avx2.blood` for BMI1 `andn` / BMI2 `rorx`).
 priv fn sha256_scalar_ir(ptr: PtrWidth) -> str {
     let bp_gep: str = match ptr {
-        PtrWidth.B32 => "  %boff32 = trunc i64 %boff to i32\n  %bp = getelementptr nuw i8, ptr %blocks, i32 %boff32\n",
+        PtrWidth.B32 | PtrWidth.B16 => "  %boff32 = trunc i64 %boff to i32\n  %bp = getelementptr nuw i8, ptr %blocks, i32 %boff32\n",
         PtrWidth.B64 => "  %bp = getelementptr inbounds i8, ptr %blocks, i64 %boff\n",
     }
     let out: str = "define internal fastcc void @__blood_sha256_scalar(ptr %state, ptr %blocks, i64 %nblocks) #0 {\nentry:\n  %w = alloca [64 x i32], align 16\n"

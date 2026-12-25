@@ -215,18 +215,43 @@ pub struct HostTriple {
     endian: compiler.Endian
 }
 
-/// Parse a validated target triple into its resolved `HostTriple` facts.
-pub fn HostTriple.from_triple(triple: str) -> Option<HostTriple> {
+/// Parse a validated target triple into its resolved `HostTriple` facts, with an optional pointer
+/// width override (currently `PtrWidth.B16` over a 32-bit layout triple for 16-bit pluggable
+/// external backends).
+pub fn HostTriple.from_triple_with_ptr(triple: str, ptr_override: Option<compiler.PtrWidth>) -> Option<HostTriple> {
     if triple == "" { return .None }
     let .Some(llvm) = compiler.target_from_triple(triple) else { return .None }
     let profile = compiler.target_profile(llvm)
+    let ptr_width = match ptr_override {
+        .None => profile.ptr_width
+        .Some(w) => {
+            if w == profile.ptr_width || (w is compiler.PtrWidth.B16 && profile.ptr_width is compiler.PtrWidth.B32) {
+                w
+            } else {
+                return .None
+            }
+        }
+    }
     .Some(HostTriple {
         triple: triple.clone(),
         arch: profile.arch,
         os: profile.os,
-        ptr_width: profile.ptr_width,
+        ptr_width,
         endian: profile.endian,
     })
+}
+
+/// Parse a validated target triple into its resolved `HostTriple` facts.
+pub fn HostTriple.from_triple(triple: str) -> Option<HostTriple> {
+    HostTriple.from_triple_with_ptr(triple, .None)
+}
+
+/// Whether `host` matches its parsed triple profile (or a valid `B16` override over a 32-bit profile).
+pub fn HostTriple.valid(host: HostTriple) -> bool {
+    match HostTriple.from_triple_with_ptr(host.triple, .Some(host.ptr_width)) {
+        .Some(expected) => host == expected
+        .None => false
+    }
 }
 
 /// The derived `Environment` root for `HostTriple`, split out of `close_target_key()` so
@@ -237,8 +262,7 @@ pub fn host_triple_key() -> blood_core.InputKey {
 
 priv fn host_triple<R: blood_core.Reads>(mut ctx: R) -> HostTriple fails { blood_core.ReadFault } {
     let host = decode_answer<HostTriple>(required(mut ctx, .Input(host_triple_key()))?)?
-    let .Some(expected) = HostTriple.from_triple(host.triple) else { fail blood_core.ReadFault.Inconsistent }
-    if host != expected { fail blood_core.ReadFault.Inconsistent }
+    if !HostTriple.valid(host) { fail blood_core.ReadFault.Inconsistent }
     host
 }
 

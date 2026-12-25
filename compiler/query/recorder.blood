@@ -1885,7 +1885,7 @@ fn comptime_target_in(parameters: Map<blood_core.InputKey, Vec<u8>>) -> Option<b
     let .Some(host) = (try decode_answer<HostTriple>(raw.view_of())).ok() else { return .None }
     .Some(blood.comptime.Target {
         target_os: blood.eval.interp_guest_os(host.triple),
-        ptr_width: blood.eval.interp_guest_ptr_width(host.triple),
+        ptr_width: host.ptr_width,
     })
 }
 

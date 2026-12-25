@@ -23,6 +23,7 @@ pub fn backend_rpc(
     timeout_ns: u64,
     inherit_env: bool,
 ) -> Result<backend_sdk.WireResponse, str> needs { std.sys.Process } {
+    let eff_timeout_ns: u64 = if timeout_ns > 0u64 { timeout_ns } else { BACKEND_COMPILE_TIMEOUT_NS }
     let cmd = std.sys.Command {
         program: bin_path.clone(),
         args: [],
@@ -30,7 +31,7 @@ pub fn backend_rpc(
         env: if inherit_env { Option<Vec<str>>.None } else { Option<Vec<str>>.Some([]) },
         stdout: std.sys.Stream.Capture,
         stderr: std.sys.Stream.Capture,
-        timeout_ns,
+        timeout_ns: eff_timeout_ns,
     }
     let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch {
         std.sys.IoError { kind, path } => return .Err("failed to spawn external backend '$bin_path' ($path): ${kind}")
@@ -43,7 +44,7 @@ pub fn backend_rpc(
         err => .Err(err)
     }
     child.close_stdin()
-    if write_res is .Err(std.sys.IoError { kind, .. }) {
+    if write_res is .Err(std.sys.IoError { kind, .. }) && !(kind is std.sys.IoKind.BrokenPipe) {
         child.abort()
         return .Err("failed writing IPC request to external backend '$bin_path': $kind")
     }
@@ -51,7 +52,7 @@ pub fn backend_rpc(
     let stdout_all: Vec<u8> = []
     let stderr_all: Vec<u8> = []
     let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
-    let read_slice_ns: u64 = if timeout_ns > 0u64 { timeout_ns } else { BACKEND_COMPILE_TIMEOUT_NS }
+    let read_slice_ns: u64 = eff_timeout_ns
 
     // Drain stdout until EOF or frame cap exceeded.
     while true {

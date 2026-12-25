@@ -126,12 +126,16 @@ fn bake_node(types: blood.Types, ty: blood.TyId, bits: u64) -> Option<compiler.B
     Option<compiler.BirConstNode>.None
 }
 
-fn eval_world(target: str) -> blood.eval.World {
+fn eval_world_for(target: str, ptr_width: compiler.PtrWidth) -> blood.eval.World {
     blood.eval.World {
         defs: Map.new(), docs: Map.new(), blobs: Map.new(), target_os: blood.eval.interp_guest_os(target),
-        ptr_width: blood.eval.interp_guest_ptr_width(target),
+        ptr_width,
         names: blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: Map.new() }
     }
+}
+
+fn eval_world(target: str) -> blood.eval.World {
+    eval_world_for(target, blood.eval.interp_guest_ptr_width(target))
 }
 
 /// The VM decodes aggregate results by following slots relative to their
@@ -227,7 +231,7 @@ fn bake_walk<R: blood_core.Reads + FrontReads>(mut ctx: R, own: blood_core.DefId
 
 /// Non-literal consts run as solved, zero-argument BIR initializers. The same
 /// bounded VM handles aggregate values, dependent bakes and function calls.
-fn bake_run<R: blood_core.Reads + FrontReads>(mut ctx: R, row: FrontSigRow, ty: blood.TyId, label: str, triple: str, cone: CloseCone, bare: bool) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
+fn bake_run<R: blood_core.Reads + FrontReads>(mut ctx: R, row: FrontSigRow, ty: blood.TyId, label: str, triple: str, ptr_width: compiler.PtrWidth, cone: CloseCone, bare: bool) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
     let own = as_id(row.lin)
     let total_reqs = 1 + cone.bakes.len()
     let reqs = Vec.with_capacity<ConstEvalRequest>(total_reqs)
@@ -252,7 +256,7 @@ fn bake_run<R: blood_core.Reads + FrontReads>(mut ctx: R, row: FrontSigRow, ty: 
         } catch { fault => record_need(mut ctx, mut waiting, fault)? }
     }
     if waiting is .Some(fault) { fail fault }
-    let world = eval_world(triple)
+    let world = eval_world_for(triple, ptr_width)
     bake_layouts(mut ctx, mut world, cone.sigs)?
     let asked = reqs.len()
     let results = try {
@@ -281,7 +285,7 @@ fn bake_cone<R: blood_core.Reads + FrontReads>(mut ctx: R, row: FrontSigRow, ty:
         blood_core.ReadFault.Inconsistent => fail blood_core.ReadFault.Inconsistent
         InstBudgetExceeded { call, budget } => return close_budget_refused(mut ctx, call, budget)?
     }
-    bake_run(mut ctx, row, ty, label, target.triple, cone, bare)?
+    bake_run(mut ctx, row, ty, label, target.triple, target.resolved_ptr_width(), cone, bare)?
 }
 
 /// The names a well-formed runtime table binds: a nonempty table of known helpers, each named once.
@@ -398,7 +402,7 @@ fn bake_cone_needs(cone: CloseCone, mut unit_bits: Map<blood.Hash, Option<u64>>)
 fn bake_narrow<R: blood_core.Reads + FrontReads>(mut ctx: R, row: FrontSigRow, ty: blood.TyId, label: str, target: CloseTarget, seed: u64, mut unit_bits: Map<blood.Hash, Option<u64>>) -> Option<Vec<blood_core.Output>> fails { blood_core.ReadFault } {
     let own = as_id(row.lin)
     let want = seed
-    let narrow = CloseTarget { triple: target.triple.clone() }
+    let narrow = CloseTarget { triple: target.triple.clone(), ptr_width: target.ptr_width }
     loop {
         narrow.runtime = bake_runtime_for(target.runtime, want)
         let cone = try { bake_walk(mut ctx, own, narrow)? } catch {
@@ -412,7 +416,7 @@ fn bake_narrow<R: blood_core.Reads + FrontReads>(mut ctx: R, row: FrontSigRow, t
             want = want | found
             continue
         }
-        let out = bake_run(mut ctx, row, ty, label, target.triple, cone, false)?
+        let out = bake_run(mut ctx, row, ty, label, target.triple, target.resolved_ptr_width(), cone, false)?
         if out[0].answer is .Ready(_) { break Option<Vec<blood_core.Output>>.Some { value: out } }
         break Option<Vec<blood_core.Output>>.None
     }
@@ -430,14 +434,14 @@ fn bake_narrow<R: blood_core.Reads + FrontReads>(mut ctx: R, row: FrontSigRow, t
 fn bake_vm<R: blood_core.Reads + FrontReads>(mut ctx: R, row: FrontSigRow, ty: blood.TyId, label: str, target: CloseTarget, catalog: bool) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
     let own = as_id(row.lin)
     if catalog {
-        let bare = CloseTarget { triple: target.triple.clone() }
+        let bare = CloseTarget { triple: target.triple.clone(), ptr_width: target.ptr_width }
         let cone = try { bake_walk(mut ctx, own, bare)? } catch {
             blood_core.ReadFault.Need(p) => fail blood_core.ReadFault.Need(p)
             blood_core.ReadFault.Unavailable => fail blood_core.ReadFault.Unavailable
             blood_core.ReadFault.Inconsistent => fail blood_core.ReadFault.Inconsistent
             InstBudgetExceeded { call, budget } => return close_budget_refused(mut ctx, call, budget)?
         }
-        let local = bake_run(mut ctx, row, ty, label, target.triple, cone, true)?
+        let local = bake_run(mut ctx, row, ty, label, target.triple, target.resolved_ptr_width(), cone, true)?
         if local[0].answer is .Ready(_) { return local }
         let unit_bits = Map.new<blood.Hash, Option<u64>>()
         if bake_cone_needs(cone, mut unit_bits) is .Some(bits) && bits != 0u64 {
@@ -679,7 +683,7 @@ fn bake_direct(def: blood.Hash, tree: blood.TyTree, world: blood.eval.World, env
 /// A named type also reads the const's signature closure and lays out its nominals as the VM path
 /// does (`bake_layouts`). The ops `bake_direct_op` takes build no buffer, function or runtime cell,
 /// so an enum's cell glue is the one buffer need its unit can raise, and only a named type carries one.
-fn bake_direct_at<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core.DefId, row: FrontSigRow, ty: blood.TyId, triple: str) -> Option<BakedWire> fails { blood_core.ReadFault } {
+fn bake_direct_at<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core.DefId, row: FrontSigRow, ty: blood.TyId, triple: str, ptr_width: compiler.PtrWidth) -> Option<BakedWire> fails { blood_core.ReadFault } {
     let tree = blood.detach_ty(row.sig.types, ty)
     if !bake_direct_shape(tree.types) { return Option<BakedWire>.None }
     let key = DevKey { id }
@@ -687,7 +691,7 @@ fn bake_direct_at<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core.D
     let named = for t in tree.types.nodes { if t is .Named { break true } } else { false }
     let glue = if named { blood.link.rt_str_flush_bits() | blood.link.rt_buf_flush_bits() } else { blood.link.rt_str_flush_bits() }
     if body.id != close_identity(id) || (bake_bir_type_bits(body.unit.types) & ~glue) != 0u64 { return Option<BakedWire>.None }
-    let world = eval_world(triple)
+    let world = eval_world_for(triple, ptr_width)
     // An unnamed const keeps no rows, so any struct or enum its body builds leaves the bake to the VM.
     let env = blood.Sigs.empty()
     let ref_rows: Vec<Option<u64>> = []
@@ -725,13 +729,13 @@ pub fn stage_bake<R: blood_core.Reads + FrontReads>(mut ctx: R, product: blood_c
     let runtime = runtime_target(mut ctx)?
     // A mode runs the initializer differently (`eval_const_inits_for`), so a bake answers one mode.
     comptime_mode_read(mut ctx)?
-    let target = CloseTarget { triple: move host.triple, runtime }
+    let target = CloseTarget { triple: move host.triple, runtime, ptr_width: .Some(host.ptr_width) }
     // A literal initializer needs no link, VM, or native DLL: only when every runtime helper is
     // bound (so a link could not have refused it for a missing one). `Diff` skips the fast path so
     // it still exercises VM vs native parity on literal initializers.
     let names = bake_runtime_names(target.runtime)
     let catalog = names is .Some(_)
-    if !(blood.comptime.comptime_mode() is blood.comptime.Mode.Diff) && bake_runtime_whole(names) && bake_direct_at(mut ctx, id, row, ty, target.triple)? is .Some(out) {
+    if !(blood.comptime.comptime_mode() is blood.comptime.Mode.Diff) && bake_runtime_whole(names) && bake_direct_at(mut ctx, id, row, ty, target.triple, host.ptr_width)? is .Some(out) {
         return [blood_core.Output { facet: .BakedValue, answer: .Ready(blood_core.packed(out)) }]
     }
     bake_vm(mut ctx, row, ty, label, target, catalog)?

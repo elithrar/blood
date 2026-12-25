@@ -176,6 +176,7 @@ pub struct ManifestWorkspaceSnapshot {
     grant: PackageManifest
     root_name: str
     ws_grants: Vec<Grant> = []
+    ws_backends: Vec<BackendSpec> = []
     wildcard_member_dirs: Option<Vec<str>> = Option.None
     files: Vec<ManifestFileSnapshot> = []
 }
@@ -238,6 +239,7 @@ pub fn manifest_workspace_snapshot_with(
     let dirs: Vec<str> = []
     let has_wildcards = false
     let ws_grants: Vec<Grant> = []
+    let ws_backends: Vec<BackendSpec> = []
     let vouched = false
     let found: Vec<PkgFound> = []
     let root_pkg: Option<PackageManifest> = Option.None
@@ -249,6 +251,7 @@ pub fn manifest_workspace_snapshot_with(
                 err => fail WorkspaceFault.Malformed { path: ws_file.clone(), at: pkg_error_at(wt, err) }
             }
             ws_grants = ws.grants.clone()
+            ws_backends = ws.backends.clone()
             let expanded_cache = Map.new<str, Vec<str>>()
             for member in ws.members {
                 if pkg_member_escapes(member) {
@@ -327,7 +330,55 @@ pub fn manifest_workspace_snapshot_with(
     let all_local = manifest_all_local(found, root_pkg)
     let root_name = grant.name.clone()
     let wildcard_member_dirs: Option<Vec<str>> = if has_wildcards { Option.Some(dirs) } else { Option.None }
-    ManifestWorkspaceSnapshot { vouched, found, all_local, root_pkg, grant, root_name, ws_grants, wildcard_member_dirs, files }
+    ManifestWorkspaceSnapshot { vouched, found, all_local, root_pkg, grant, root_name, ws_grants, ws_backends, wildcard_member_dirs, files }
+}
+
+priv fn me_dep_source_eq(a: DepSource, b: DepSource) -> bool {
+    match (a, b) {
+        (DepSource.Workspace, DepSource.Workspace) => true
+        (DepSource.Blood, DepSource.Blood) => true
+        (DepSource.Path { path: pa }, DepSource.Path { path: pb }) => pa == pb
+        (
+            DepSource.Git { url: ua, rev: ra, tag: ta, branch: ba, version: va, hash: ha, path: pa },
+            DepSource.Git { url: ub, rev: rb, tag: tb, branch: bb, version: vb, hash: hb, path: pb },
+        ) => ua == ub && ra == rb && ta == tb && ba == bb && va == vb && ha == hb && pa == pb
+        _ => false
+    }
+}
+
+priv fn me_backend_spec_eq(a: BackendSpec, b: BackendSpec) -> bool {
+    a.name == b.name
+        && me_dep_source_eq(a.source, b.source)
+        && lock_caps_sorted(a.effective_caps()) == lock_caps_sorted(b.effective_caps())
+        && a.allow_ffi == b.allow_ffi
+}
+
+/// Collect all `BackendSpec` entries declared in local workspace/package manifests from `snap`,
+/// deduplicating identical entries and refusing conflicting definitions of the same backend name.
+pub fn manifest_declared_backends(snap: ManifestWorkspaceSnapshot) -> Vec<BackendSpec> fails { WorkspaceFault } {
+    let out: Vec<BackendSpec> = []
+    for b in snap.ws_backends {
+        let dup = for e in out { if e.name == b.name { break Option.Some(e.clone()) } } else { Option.None }
+        match dup {
+            Option.Some(prev) => if !me_backend_spec_eq(prev, b) {
+                fail WorkspaceFault.Malformed { path: "workspace.blood", at: "conflicting declarations for external backend '${b.name}'" }
+            }
+            Option.None => out.push(b.clone())
+        }
+    }
+    for f in snap.all_local {
+        for b in f.manifest.backends {
+            let dup = for e in out { if e.name == b.name { break Option.Some(e.clone()) } } else { Option.None }
+            match dup {
+                Option.Some(prev) => if !me_backend_spec_eq(prev, b) {
+                    let mf = if pkg_at_root(f.dir) { "package.blood" } else { "${f.dir}/package.blood" }
+                    fail WorkspaceFault.Malformed { path: mf, at: "conflicting declarations for external backend '${b.name}'" }
+                }
+                Option.None => out.push(b.clone())
+            }
+        }
+    }
+    out
 }
 
 /// One missing authority grant on a local workspace dependency edge of the edited package.

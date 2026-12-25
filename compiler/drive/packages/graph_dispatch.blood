@@ -450,13 +450,199 @@ priv fn pkg_fetch_locked_with(cache: str, root: blood.drive_core.PackageManifest
             }
         }
     }
+    for dep in lock.backends {
+        let _ = pkg_fetch_in(cache, dep, true, mut pass)?
+    }
+}
+
+priv fn pkg_backend_manifest_uses_ffi(mf: blood.drive_core.PackageManifest) -> bool {
+    if mf.ffi is Option.Some(_) { return true }
+    for d in mf.deps {
+        if d.allow_ffi || d.allow_callbacks.len() > 0u64 { return true }
+    }
+    for g in mf.grants {
+        if g.allow_ffi || g.allow_callbacks.len() > 0u64 { return true }
+    }
+    false
+}
+
+/// Normalize any `github:` shorthand inside `BackendSpec.source` before validation or locking.
+priv fn pkg_normalize_backend_specs(specs: Vec<blood.drive_core.BackendSpec>) -> Vec<blood.drive_core.BackendSpec> fails { PkgFault } {
+    let out: Vec<blood.drive_core.BackendSpec> = Vec.with_capacity<blood.drive_core.BackendSpec>(specs.len())
+    for spec in specs {
+        let norm_src = match spec.source {
+            blood.drive_core.DepSource.Git { url, rev, tag, branch, version, hash, path } if url.starts_with("github:") => {
+                let (g_url, g_rev, g_tag, g_branch) = pkg_normalize_github_git_source(url, rev, tag, branch)?
+                blood.drive_core.DepSource.Git {
+                    url: g_url,
+                    rev: g_rev,
+                    tag: g_tag,
+                    branch: g_branch,
+                    version: version.clone(),
+                    hash: hash.clone(),
+                    path: path.clone(),
+                }
+            }
+            other => other.clone()
+        }
+        out.push(blood.drive_core.BackendSpec { source: norm_src, ..spec.clone() })
+    }
+    out
+}
+
+/// Resolve, fetch, and manifest-verify every external (`DepSource.Git` / `DepSource.Blood`)
+/// pluggable backend declared in `specs`, honoring `prior.backends` under `prior_policy`.
+priv fn pkg_resolve_backends(
+    specs: Vec<blood.drive_core.BackendSpec>,
+    cache: str,
+    prior: blood.drive_core.PackageLock,
+    prior_policy: PkgPriorPolicy,
+    mut pass: PkgCheckouts,
+) -> Vec<blood.drive_core.LockedDep> needs { std.os.Libc } fails { PkgFault } {
+    let norm_specs = pkg_normalize_backend_specs(specs)?
+    let prior_b_lock = blood.drive_core.PackageLock { deps: prior.backends.clone() }
+    let locked: Vec<blood.drive_core.LockedDep> = []
+    for spec in norm_specs {
+        if !spec.source.is_external() { continue }
+        let (e_url, e_ref, e_rev, e_commit, e_hash, e_version, e_path): (str, str, str, str, str, str, str) = match spec.source {
+            blood.drive_core.DepSource.Blood => {
+                let want_ref = "refs/tags/v${blood.BLOOD_VERSION}"
+                (PKG_OFFICIAL_REPO_URL.clone(), want_ref.clone(), want_ref, "", "", "", "pkg/${spec.name}")
+            }
+            blood.drive_core.DepSource.Git { url, rev, tag, branch, version, hash, path } => {
+                let selectors: u64 = (if rev != "" { 1u64 } else { 0u64 }) + (if tag != "" { 1u64 } else { 0u64 }) + (if branch != "" { 1u64 } else { 0u64 })
+                if selectors > 1u64 {
+                    fail PkgFault { why: "external backend '${spec.name}' may set at most one of rev, tag, or branch" }
+                }
+                if (tag != "" || branch != "") && url == "" {
+                    fail PkgFault { why: "external backend '${spec.name}' requires url with tag or branch" }
+                }
+                if tag != "" && !blood.drive_core.pkg_git_ref_name_ok(tag) {
+                    fail PkgFault { why: "unsafe or invalid Git tag on backend '${spec.name}': $tag" }
+                }
+                if branch != "" && (branch == "HEAD" || !blood.drive_core.pkg_git_ref_name_ok(branch)) {
+                    fail PkgFault { why: "unsafe or invalid Git branch on backend '${spec.name}': $branch" }
+                }
+                let (want_ref, want_rev): (str, str) = if tag != "" {
+                    let r = "refs/tags/$tag"
+                    (r.clone(), r)
+                } else if branch != "" {
+                    let r = "refs/heads/$branch"
+                    (r.clone(), r)
+                } else if rev != "" {
+                    ("", rev.clone())
+                } else {
+                    ("", "HEAD")
+                }
+                (url.clone(), want_ref, want_rev, "", hash.clone(), version.clone(), path.clone())
+            }
+            blood.drive_core.DepSource.Path { .. } | blood.drive_core.DepSource.Workspace => continue
+        }
+        let want = blood.drive_core.LockedDep {
+            name: spec.name.clone(),
+            url: e_url,
+            ref: e_ref,
+            rev: e_rev,
+            commit: e_commit,
+            hash: e_hash,
+            version: e_version,
+            path: e_path,
+            caps: pkg_sort_caps(spec.effective_caps()),
+            allow_ffi: spec.allow_ffi,
+        }
+        pkg_apply_prior(cache, prior_b_lock, false, prior_policy, pass.offline, mut want)?
+        let dep = pkg_fetch_in_with(cache, want, true, false, "", mut pass)?
+        let dir = pkg_cached(cache, dep.hash)?
+        let manifest = pkg_read("$dir/package.blood")?
+        if dep.version != "" {
+            try {
+                blood.drive_core.lock_check_version_floor(dep.name, dep.version, manifest.version)?
+            } catch {
+                err => fail PkgFault { why: blood.drive_core.pkg_error_plain(err) }
+            }
+        }
+        match verify_backend_manifest(dir, manifest, spec) {
+            .Ok(_) => ()
+            .Err(why) => fail PkgFault { why }
+        }
+        dep.version = manifest.version.clone()
+        let union_caps: Vec<blood.drive_core.Cap> = match manifest.caps {
+            Option.Some(cs) => cs.clone()
+            Option.None => spec.effective_caps()
+        }
+        for md in manifest.deps { pkg_merge_caps(mut union_caps, md.caps) }
+        for mg in manifest.grants { pkg_merge_caps(mut union_caps, mg.caps) }
+        dep.caps = pkg_sort_caps(union_caps)
+        dep.allow_ffi = pkg_backend_manifest_uses_ffi(manifest)
+        dep.allow_callbacks = []
+        dep.test_only = false
+        locked.push(dep)
+    }
+    try {
+        blood.drive_core.validate_locked_backends(norm_specs, blood.drive_core.PackageLock { backends: locked.clone() })?
+    } catch {
+        err => fail PkgFault { why: blood.drive_core.pkg_error_plain(err) }
+    }
+    locked
+}
+
+/// Validate `lock.backends` against `specs` and verify official repository URLs BEFORE issuing
+/// any network fetches so a tampered `package.lock` cannot trigger unapproved remote clones.
+priv fn pkg_validate_locked_backends_pre_fetch(
+    specs: Vec<blood.drive_core.BackendSpec>,
+    lock: blood.drive_core.PackageLock,
+) -> Vec<blood.drive_core.BackendSpec> fails { PkgFault } {
+    let norm_specs = pkg_normalize_backend_specs(specs)?
+    try {
+        blood.drive_core.validate_locked_backends(norm_specs, lock)?
+    } catch {
+        err => fail PkgFault { why: blood.drive_core.pkg_error_plain(err) }
+    }
+    for b in lock.backends {
+        for spec in norm_specs {
+            if spec.name == b.name {
+                if spec.source is blood.drive_core.DepSource.Blood && !pkg_is_official_url(b.url) {
+                    fail PkgFault { why: "official external backend '${b.name}' locked url '${b.url}' does not match expected '${PKG_OFFICIAL_REPO_URL}'" }
+                }
+                break
+            }
+        }
+    }
+    norm_specs
+}
+
+/// Validate `lock.backends` against `specs` and verify every locked backend tree is present in
+/// `cache` and still satisfies `verify_backend_manifest`.
+priv fn pkg_verify_cached_backends(
+    cache: str,
+    specs: Vec<blood.drive_core.BackendSpec>,
+    lock: blood.drive_core.PackageLock,
+) needs { std.os.Libc } fails { PkgFault } {
+    let norm_specs = pkg_validate_locked_backends_pre_fetch(specs, lock)?
+    for b in lock.backends {
+        let dir = pkg_cached(cache, b.hash)?
+        let manifest = pkg_read("$dir/package.blood")?
+        for spec in norm_specs {
+            if spec.name == b.name {
+                match verify_backend_manifest(dir, manifest, spec) {
+                    .Ok(_) => ()
+                    .Err(why) => fail PkgFault { why }
+                }
+                break
+            }
+        }
+    }
 }
 
 /// Summary printed after `blood pkg lock` or `blood pkg fetch` verifies every dependency: keeps
 /// the count line and lists each dependency declaring `ffi` (or granted `allow_ffi`) with its
 /// unique `c_sources` and `libs` counts.
 priv fn pkg_summary_text(lock: blood.drive_core.PackageLock, found: Vec<blood.drive_core.PkgFound>) -> str {
-    let out = "pkg: ${lock.deps.len()} verified dependencies\n"
+    let out = if lock.backends.len() > 0u64 {
+        "pkg: ${lock.deps.len()} verified dependencies, ${lock.backends.len()} verified backends\n"
+    } else {
+        "pkg: ${lock.deps.len()} verified dependencies\n"
+    }
     for i in 0..found.len() {
         let f = found[i]
         match f.manifest.ffi {
@@ -488,6 +674,7 @@ priv struct PkgOkJson {
     priv frozen: bool
     priv count: u64
     priv deps: Vec<PkgDepJson>
+    @std.Json(omit_empty: true) priv backends: Vec<PkgDepJson> = []
 }
 
 @derive(std.Json)
@@ -537,12 +724,26 @@ priv fn pkg_render_ok(req: PkgRequest, frozen: bool, fmt: blood.diag.RenderForma
                 libs,
             })
         }
+        let backends: Vec<PkgDepJson> = Vec.with_capacity(lock.backends.len())
+        for b in lock.backends {
+            backends.push(PkgDepJson {
+                name: b.name.clone(),
+                version: b.version.clone(),
+                rev: b.rev.clone(),
+                hash: b.hash.clone(),
+                path: b.path.clone(),
+                allow_ffi: b.allow_ffi,
+                c_sources: 0u64,
+                libs: 0u64,
+            })
+        }
         return blood.diag.Rendered.json(PkgOkJson {
             ok: true,
             command: pkg_req_name(req),
             frozen,
             count: lock.deps.len(),
             deps,
+            backends,
         }, 0u8)
     }
     blood.diag.Rendered { text: pkg_summary_text(lock, found), code: 0u8 }
@@ -755,23 +956,29 @@ priv fn exec_pkg_in_with_opts(root_dir: str, req: PkgRequest, frozen: bool, offl
         let clean_root = pkg_cli_clean_root(root_dir)
         let lock_path = pkg_cli_join(clean_root, "package.lock")
         let cache = pkg_cache_root()
-        let (root, all_local, in_workspace, root_name, prior_lock, lock_snap) = if req is PkgRequest.Lock && !frozen {
+        let (root, all_local, in_workspace, root_name, declared_backends, prior_lock, lock_snap) = if req is PkgRequest.Lock && !frozen {
             pkg_cli_require_manifest(clean_root)?
             let snap = pkg_with_commit_lock<PkgWsLockSnapshot>(clean_root, || { pkg_cli_snapshot_ws_and_lock(clean_root, lock_path, true)? })?
             let grant = snap.ws.grant.clone()
             let all_local = snap.ws.all_local.clone()
             let in_ws = snap.ws.vouched
             let rname = snap.ws.root_name.clone()
+            let decl_b = try { blood.drive_core.manifest_declared_backends(snap.ws)? } catch {
+                err => fail pkg_workspace_fault(err)
+            }
             let prior = snap.prior_lock.clone()
-            (grant, all_local, in_ws, rname, prior, Option.Some(snap))
+            (grant, all_local, in_ws, rname, decl_b, prior, Option.Some(snap))
         } else {
             let ws = provide { blood.drive_core.SystemManifestWorkspaceReader } {
                 try { blood.drive_core.manifest_workspace_snapshot_with(clean_root, "", Option.None)? } catch {
                     err => fail pkg_workspace_fault(err)
                 }
             }
+            let decl_b = try { blood.drive_core.manifest_declared_backends(ws)? } catch {
+                err => fail pkg_workspace_fault(err)
+            }
             let none: Option<PkgWsLockSnapshot> = Option.None
-            (ws.grant, ws.all_local, ws.vouched, ws.root_name, blood.drive_core.PackageLock {}, none)
+            (ws.grant, ws.all_local, ws.vouched, ws.root_name, decl_b, blood.drive_core.PackageLock {}, none)
         }
         let disk = blood.drive_core.system_disk()
         let (lock, pre_found) = match req {
@@ -790,7 +997,17 @@ priv fn exec_pkg_in_with_opts(root_dir: str, req: PkgRequest, frozen: bool, offl
                         }
                     }
                     match checked {
-                        blood.drive_core.PkgCachedCheck.Ok { found: pf } => (res.lock, pf)
+                        blood.drive_core.PkgCachedCheck.Ok { found: pf } => {
+                            let bpass = PkgCheckouts { offline }
+                            defer { pkg_checkouts_drop(bpass) }
+                            let locked_backends = try {
+                                pkg_resolve_backends(declared_backends, cache, prior_lock, PkgPriorPolicy.CachedOnly, mut bpass)?
+                            } catch {
+                                err => { pkg_cli_prune_after_abort(clean_root, lock_path); fail err }
+                            }
+                            let full_lock = blood.drive_core.PackageLock { backends: locked_backends, ..res.lock }
+                            (full_lock, pf)
+                        }
                         blood.drive_core.PkgCachedCheck.Authority { deficits, why } => {
                             pkg_cli_prune_after_abort(clean_root, lock_path)
                             fail PkgFault { why: pkg_lock_authority_why(clean_root, cache, root, in_workspace, all_local, root_name, prior_lock, res, deficits, why, why)? }
@@ -803,6 +1020,9 @@ priv fn exec_pkg_in_with_opts(root_dir: str, req: PkgRequest, frozen: bool, offl
                     PkgFault { why } => fail PkgFault { why: "cannot update package.lock with --frozen: $why" }
                 }
                 let pf = pkg_check_cached_or_fail(mut disk, clean_root, lock_path, root, lock, frozen, false)?
+                try { pkg_verify_cached_backends(cache, declared_backends, lock)? } catch {
+                    PkgFault { why } => fail PkgFault { why: "cannot update package.lock with --frozen: $why" }
+                }
                 (lock, pf)
             }
             PkgRequest.Fetch => {
@@ -813,8 +1033,22 @@ priv fn exec_pkg_in_with_opts(root_dir: str, req: PkgRequest, frozen: bool, offl
                 } else {
                     pkg_read_lock(lock_path, root)?
                 }
+                try { let _ = pkg_validate_locked_backends_pre_fetch(declared_backends, lock)? } catch {
+                    PkgFault { why } => if frozen {
+                        fail PkgFault { why: "cannot fetch with --frozen: $why" }
+                    } else {
+                        fail PkgFault { why }
+                    }
+                }
                 if !frozen { pkg_fetch_locked_with(cache, root, lock, offline)? }
                 let pf = pkg_check_cached_or_fail(mut disk, clean_root, lock_path, root, lock, frozen, false)?
+                try { pkg_verify_cached_backends(cache, declared_backends, lock)? } catch {
+                    PkgFault { why } => if frozen {
+                        fail PkgFault { why: "cannot fetch with --frozen: $why" }
+                    } else {
+                        fail PkgFault { why }
+                    }
+                }
                 (lock, pf)
             }
             _ => (blood.drive_core.PackageLock {}, Vec.new<blood.drive_core.PkgFound>())
