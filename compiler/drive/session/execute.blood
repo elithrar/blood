@@ -469,6 +469,35 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
                 if external_backend_resolve_out(entry, out, ext.desc) is .Err(why) {
                     return cli_usage_refusal(why, fmt)
                 }
+                if !ext.desc.wants_ir && ext.desc.wants_sources {
+                    let (before_units, check_names) = match external_backend_collect_source_units(root, entry) {
+                        .Ok(pair) => pair
+                        .Err(why) => return cli_usage_refusal(why, fmt)
+                    }
+                    let check_inv = CliInvocation { cmd: Command.Check { names: check_names }, verb: "check", ..raw_inv.clone() }
+                    let accepted = qv2_run_in_resident_body(mut daemon, check_inv, root, mut lib, identity, mut prof, opts, mut active_store_dir, mut warnings)?
+                    if accepted.code != 0u8 { return accepted }
+                    let (after_units, _) = match external_backend_collect_source_units(root, entry) {
+                        .Ok(pair) => pair
+                        .Err(why) => return cli_usage_refusal(why, fmt)
+                    }
+                    if after_units.len() != before_units.len() {
+                        return cli_usage_refusal("$entry package changed during checking, rebuild it", fmt)
+                    }
+                    for i in 0..after_units.len() {
+                        if after_units[i].name != before_units[i].name || after_units[i].source != before_units[i].source {
+                            return cli_usage_refusal("${after_units[i].name} changed during checking, rebuild it", fmt)
+                        }
+                    }
+                    blood.drive_core.advance_span(mut prof, mut phase, .Emit)
+                    let emitted = try {
+                        let text = external_backend_emit(ext, Option.None, move after_units, entry, out, opt, fmt, mut warnings)?
+                        blood.diag.Rendered { text, code: 0u8 }
+                    } catch {
+                        refusal => qv2_host_refused(refusal, fmt, 1u8)
+                    }
+                    return emitted
+                }
                 let layout_triple = external_backend_layout_triple(ext.desc)
                 let new_cmd = Command.Build {
                     entry: entry.clone(),

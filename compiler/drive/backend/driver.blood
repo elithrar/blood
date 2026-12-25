@@ -54,8 +54,20 @@ pub fn external_backend_validate_flags(
 /// Resolve the final output path and `emit_format` string for an external backend build using the
 /// backend's [[backend_sdk.TargetDescriptor.default_ext]] and `supported_formats`.
 pub fn external_backend_resolve_out(entry: str, out: str, desc: backend_sdk.TargetDescriptor) -> Result<(str, str), str> {
-    let final_out: str = if out.trim() != "" {
-        out.trim().clone()
+    let trimmed_entry = entry.trim()
+    let trimmed_out = out.trim()
+    if trimmed_out != "" && (trimmed_out == trimmed_entry || trimmed_out.ends_with(".blood")) {
+        return .Err("refusing to overwrite Blood source file '$trimmed_out'; pass a non-.blood output path with `-o OUT`")
+    }
+    let final_out: str = if trimmed_out != "" {
+        trimmed_out.clone()
+    } else if trimmed_entry.ends_with(".blood") {
+        let flavor = std.path.host_flavor()
+        let leaf = (try std.path.file_name_in(flavor, trimmed_entry)).ok() ?? trimmed_entry.clone()
+        if !leaf.ends_with(".blood") || leaf.len() <= 6u64 {
+            return .Err("cannot derive a default output filename from entry '$entry'; pass `-o OUT`")
+        }
+        "${leaf[0u64..leaf.len() - 6u64]}${desc.default_ext}"
     } else {
         let stem = cli_build_default_out_stem(entry) ?? return .Err("cannot derive a default output filename from entry '$entry'; pass `-o OUT`")
         "$stem${desc.default_ext}"
@@ -82,6 +94,54 @@ pub fn external_backend_resolve_out(entry: str, out: str, desc: backend_sdk.Targ
         }
     }
     .Ok((final_out, emit_format))
+}
+
+/// Collect checked source files for a source-only external backend (`wants_ir == false &&
+/// wants_sources == true`), returning `(units, check_names)`.
+pub fn external_backend_collect_source_units(root: str, entry: str) -> Result<(Vec<backend_sdk.SourceUnit>, Vec<str>), str> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let trimmed = entry.trim()
+    let units: Vec<backend_sdk.SourceUnit> = []
+    let check_names: Vec<str> = []
+    if trimmed.ends_with(".blood") {
+        let entry_leaf = (try std.path.file_name_in(flavor, trimmed)).ok() ?? trimmed.clone()
+        let entry_src = std.sys.Fs.read_text(trimmed) ?? return .Err("cannot read $trimmed")
+        units.push(backend_sdk.SourceUnit { name: entry_leaf.clone(), source: entry_src })
+        let dir = (try std.path.parent_in(flavor, trimmed)).ok() ?? "."
+        let list_dir = if dir.is_empty() { "." } else { dir }
+        check_names.push(if list_dir == "." { entry_leaf.clone() } else { "$list_dir/$entry_leaf" })
+        let entries = (try std.sys.Fs.list(list_dir)).ok() ?? return .Ok((units, check_names))
+        let names: Vec<str> = [e.name.clone() for e in entries if !(e.kind is std.sys.FileKind.Dir) && !e.name.starts_with(".")]
+        names.sort()
+        for name in names {
+            if !name.ends_with(".blood") || name == entry_leaf || name == "package.blood" ||
+                name == "workspace.blood" || name.ends_with("_tests.blood") {
+                continue
+            }
+            let path = if list_dir == "." { name.clone() } else { "$list_dir/$name" }
+            let src = std.sys.Fs.read_text(path) ?? return .Err("cannot read $path")
+            units.push(backend_sdk.SourceUnit { name: name.clone(), source: src })
+            check_names.push(path)
+        }
+        return .Ok((units, check_names))
+    }
+    let scan_dir = if root.trim() == "" { "." } else { root.trim().clone() }
+    let entries = (try std.sys.Fs.list(scan_dir)).ok() ?? return .Err("cannot list source directory '$scan_dir'")
+    let names: Vec<str> = [e.name.clone() for e in entries if !(e.kind is std.sys.FileKind.Dir) && !e.name.starts_with(".")]
+    names.sort()
+    for name in names {
+        if !name.ends_with(".blood") || name == "package.blood" ||
+            name == "workspace.blood" || name.ends_with("_tests.blood") {
+            continue
+        }
+        let path = if scan_dir == "." { name.clone() } else { "$scan_dir/$name" }
+        let src = std.sys.Fs.read_text(path) ?? return .Err("cannot read $path")
+        units.push(backend_sdk.SourceUnit { name: name.clone(), source: src })
+    }
+    if units.len() == 0u64 {
+        return .Err("no .blood source files found in '$scan_dir'")
+    }
+    .Ok((units, check_names))
 }
 
 /// Choose the built-in frontend layout triple used during Blood's check/close phase for an

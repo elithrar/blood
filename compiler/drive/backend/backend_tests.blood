@@ -198,6 +198,14 @@ test "external_backend_validate_flags, external_backend_resolve_out, and layout 
         .Ok((path, fmt)) => assert path == "demo.bin" && fmt == "bin"
         .Err(_) => assert false
     }
+    match external_backend_resolve_out("board.blood", "", desc) {
+        .Ok((path, fmt)) => assert path == "board.bin" && fmt == "bin"
+        .Err(_) => assert false
+    }
+    match external_backend_resolve_out("board.blood", "board.blood", desc) {
+        .Err(msg) => assert msg.contains("refusing to overwrite")
+        .Ok(_) => assert false
+    }
     match external_backend_resolve_out("demo.main", "/tmp/fw.ihx", desc) {
         .Ok((path, fmt)) => assert path == "/tmp/fw.ihx" && fmt == "hex"
         .Err(_) => assert false
