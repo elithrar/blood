@@ -1,0 +1,387 @@
+/// Unit tests for pluggable external backend verification, CLI spec parsing, flag validation,
+/// default output naming, and layout triple selection (`namespace blood.drive`).
+namespace blood.drive;
+
+priv fn bt_sample_manifest() -> blood.drive_core.PackageManifest {
+    blood.drive_core.PackageManifest {
+        name: "demo_backend",
+        entry: "demo_backend.main",
+        caps: Option.Some([blood.drive_core.Cap.Stdio]),
+    }
+}
+
+priv fn bt_sample_spec() -> blood.drive_core.BackendSpec {
+    blood.drive_core.BackendSpec {
+        name: "mcs51",
+        source: blood.drive_core.DepSource.Path { path: "../blood-backend-mcs51" },
+    }
+}
+
+priv fn bt_sample_desc() -> backend_sdk.TargetDescriptor {
+    backend_sdk.TargetDescriptor {
+        name: "mcs51",
+        summary: "Intel 8051 (MCS-51)",
+        ptr_bits: 16u8,
+        endian: backend_sdk.Endian.Big,
+        default_ext: ".bin",
+        supported_formats: ["bin", "hex"],
+        wants_ir: true,
+        capabilities: backend_sdk.BackendCapabilities {
+            exe: true,
+            bare_metal: true,
+            opt: true,
+        },
+        run_refusal: "flash with stcgal",
+    }
+}
+
+test "verify_backend_manifest accepts default Stdio-only User backend and refuses privilege escalation" {
+    let spec = bt_sample_spec()
+    let ok_mf = bt_sample_manifest()
+    assert verify_backend_manifest("/tmp/b", ok_mf, spec) == Result<str, str>.Ok("demo_backend.main")
+
+    // Omitting `caps` (implicit Model B ambient authority) is refused.
+    let no_caps = blood.drive_core.PackageManifest { name: "b", entry: "b.main" }
+    match verify_backend_manifest("/tmp/b", no_caps, spec) {
+        .Err(msg) => assert msg.contains("must explicitly declare `caps: [...]`")
+        .Ok(_) => assert false
+    }
+
+    // Requesting .Fs or .Net beyond default [.Stdio] ceiling is refused.
+    let fs_mf = blood.drive_core.PackageManifest {
+        name: "b",
+        entry: "b.main",
+        caps: Option.Some([blood.drive_core.Cap.Stdio, blood.drive_core.Cap.Fs]),
+    }
+    match verify_backend_manifest("/tmp/b", fs_mf, spec) {
+        .Err(msg) => assert msg.contains(".Fs") && msg.contains("beyond its granted ceiling")
+        .Ok(_) => assert false
+    }
+
+    // Explicitly approving [.Stdio, .Fs] on BackendSpec allows it.
+    let spec_with_fs = blood.drive_core.BackendSpec {
+        name: "mcs51",
+        source: blood.drive_core.DepSource.Path { path: "../b" },
+        caps: Option.Some([blood.drive_core.Cap.Stdio, blood.drive_core.Cap.Fs]),
+    }
+    assert verify_backend_manifest("/tmp/b", fs_mf, spec_with_fs) == Result<str, str>.Ok("b.main")
+
+    // Elevated trust is refused.
+    let comp_mf = blood.drive_core.PackageManifest {
+        name: "b",
+        trust: blood.PackageTrust.Compiler,
+        entry: "b.main",
+        caps: Option.Some([blood.drive_core.Cap.Stdio]),
+    }
+    match verify_backend_manifest("/tmp/b", comp_mf, spec) {
+        .Err(msg) => assert msg.contains("User trust")
+        .Ok(_) => assert false
+    }
+
+    // Native FFI is refused unless allow_ffi: true.
+    let ffi_mf = blood.drive_core.PackageManifest {
+        name: "b",
+        entry: "b.main",
+        caps: Option.Some([blood.drive_core.Cap.Stdio]),
+        ffi: Option.Some(blood.drive_core.FfiSpec { symbols: ["c_fn"] }),
+    }
+    match verify_backend_manifest("/tmp/b", ffi_mf, spec) {
+        .Err(msg) => assert msg.contains("allow_ffi: true")
+        .Ok(_) => assert false
+    }
+    let spec_with_ffi = blood.drive_core.BackendSpec {
+        name: "mcs51",
+        source: blood.drive_core.DepSource.Path { path: "../b" },
+        allow_ffi: true,
+    }
+    assert verify_backend_manifest("/tmp/b", ffi_mf, spec_with_ffi) == Result<str, str>.Ok("b.main")
+
+    // Transitive dependency capability or FFI escalation inside mf.deps is refused.
+    let dep_cap_mf = blood.drive_core.PackageManifest {
+        name: "b",
+        entry: "b.main",
+        caps: Option.Some([blood.drive_core.Cap.Stdio]),
+        deps: [blood.drive_core.DepSpec { name: "sneaky", caps: [blood.drive_core.Cap.Net] }],
+    }
+    match verify_backend_manifest("/tmp/b", dep_cap_mf, spec) {
+        .Err(msg) => assert msg.contains("sneaky") && msg.contains(".Net")
+        .Ok(_) => assert false
+    }
+    let dep_ffi_mf = blood.drive_core.PackageManifest {
+        name: "b",
+        entry: "b.main",
+        caps: Option.Some([blood.drive_core.Cap.Stdio]),
+        deps: [blood.drive_core.DepSpec { name: "sneaky_c", allow_ffi: true }],
+    }
+    match verify_backend_manifest("/tmp/b", dep_ffi_mf, spec) {
+        .Err(msg) => assert msg.contains("sneaky_c") && msg.contains("allow_ffi: true")
+        .Ok(_) => assert false
+    }
+
+    // Transitive Grant capability or FFI escalation inside mf.grants is refused.
+    let grant_mf = blood.drive_core.PackageManifest {
+        name: "b",
+        entry: "b.main",
+        caps: Option.Some([blood.drive_core.Cap.Stdio]),
+        grants: [blood.drive_core.Grant { via: ["a", "b"], caps: [blood.drive_core.Cap.Process] }],
+    }
+    match verify_backend_manifest("/tmp/b", grant_mf, spec) {
+        .Err(msg) => assert msg.contains("transitive capabilities") && msg.contains(".Process")
+        .Ok(_) => assert false
+    }
+    let grant_ffi_mf = blood.drive_core.PackageManifest {
+        name: "b",
+        entry: "b.main",
+        caps: Option.Some([blood.drive_core.Cap.Stdio]),
+        grants: [blood.drive_core.Grant { via: ["a", "b"], allow_ffi: true }],
+    }
+    match verify_backend_manifest("/tmp/b", grant_ffi_mf, spec) {
+        .Err(msg) => assert msg.contains("transitive native FFI")
+        .Ok(_) => assert false
+    }
+
+    // Missing entry is refused.
+    let no_entry = blood.drive_core.PackageManifest {
+        name: "b",
+        caps: Option.Some([blood.drive_core.Cap.Stdio]),
+    }
+    match verify_backend_manifest("/tmp/b", no_entry, spec) {
+        .Err(msg) => assert msg.contains("no `entry:` field")
+        .Ok(_) => assert false
+    }
+}
+
+test "parse_cli_backend_spec parses local paths, GitHub shorthands, and Git URLs" {
+    match parse_cli_backend_spec("../blood-backend-mcs51") {
+        .Ok(blood.drive_core.DepSource.Path { path }) => assert path == "../blood-backend-mcs51"
+        _ => assert false
+    }
+    match parse_cli_backend_spec("github:elithrar/blood-backend-ebpf@v0.1.0") {
+        .Ok(blood.drive_core.DepSource.Git { url, tag, .. }) => {
+            assert url == "https://github.com/elithrar/blood-backend-ebpf.git"
+            assert tag == "v0.1.0"
+        }
+        _ => assert false
+    }
+    match parse_cli_backend_spec("https://example.com/backend.git") {
+        .Ok(blood.drive_core.DepSource.Git { url, .. }) => assert url == "https://example.com/backend.git"
+        _ => assert false
+    }
+    match parse_cli_backend_spec("   ") {
+        .Err(msg) => assert msg.contains("empty")
+        .Ok(_) => assert false
+    }
+}
+
+test "external_backend_validate_flags, external_backend_resolve_out, and layout triple honor descriptor capabilities" {
+    let desc = bt_sample_desc()
+    let ext = ResolvedExternalBackend {
+        name: "mcs51",
+        bin_path: "/tmp/backend",
+        pkg_dir: "/tmp/pkg",
+        tree_hash: "0123456789abcdef",
+        inherit_env: false,
+        desc: desc.clone(),
+        caps: blood.drive_core.target_capabilities_from_backend(desc.capabilities),
+    }
+    // Supported executable + --opt succeeds.
+    assert external_backend_validate_flags(ext, blood.drive_core.LinkKind.Executable, false, Option.None, Option.None, Option.None, Option.Some(blood.drive_core.OptLevel.Os), compiler.Sanitizer.None, "", Option.None) is Option.None
+    // Unsupported --lto, --pgo, --emit cdylib, --asan, --rt-prefix are refused cleanly.
+    assert external_backend_validate_flags(ext, blood.drive_core.LinkKind.CDylib, false, Option.None, Option.None, Option.None, Option.None, compiler.Sanitizer.None, "", Option.None) is Option.Some(_)
+    assert external_backend_validate_flags(ext, blood.drive_core.LinkKind.Executable, false, Option.None, Option.Some(blood.drive_core.LtoMode.Thin), Option.None, Option.None, compiler.Sanitizer.None, "", Option.None) is Option.Some(_)
+    assert external_backend_validate_flags(ext, blood.drive_core.LinkKind.Executable, false, Option.None, Option.None, Option.Some(blood.drive_core.PgoMode.Off), Option.None, compiler.Sanitizer.None, "", Option.None) is Option.Some(_)
+    assert external_backend_validate_flags(ext, blood.drive_core.LinkKind.Executable, false, Option.None, Option.None, Option.None, Option.None, compiler.Sanitizer.Address, "", Option.None) is Option.Some(_)
+    assert external_backend_validate_flags(ext, blood.drive_core.LinkKind.Executable, false, Option.None, Option.None, Option.None, Option.None, compiler.Sanitizer.None, "app", Option.None) is Option.Some(_)
+
+    // Default output derivation uses desc.default_ext and normalizes .ihx -> hex.
+    match external_backend_resolve_out("demo.main", "", desc) {
+        .Ok((path, fmt)) => assert path == "demo.bin" && fmt == "bin"
+        .Err(_) => assert false
+    }
+    match external_backend_resolve_out("board.blood", "", desc) {
+        .Ok((path, fmt)) => assert path == "board.bin" && fmt == "bin"
+        .Err(_) => assert false
+    }
+    match external_backend_resolve_out("board.blood", "board.blood", desc) {
+        .Err(msg) => assert msg.contains("refusing to overwrite")
+        .Ok(_) => assert false
+    }
+    match external_backend_resolve_out("demo.main", "/tmp/fw.ihx", desc) {
+        .Ok((path, fmt)) => assert path == "/tmp/fw.ihx" && fmt == "hex"
+        .Err(_) => assert false
+    }
+    match external_backend_resolve_out("demo.main", "/tmp/fw.elf", desc) {
+        .Err(msg) => assert msg.contains("does not support output format 'elf'")
+        .Ok(_) => assert false
+    }
+
+    // Pointer-width layout triple selection.
+    assert external_backend_layout_triple(desc) == blood.drive_core.WASM32_UNKNOWN.triple()
+    let desc64 = backend_sdk.TargetDescriptor {
+        name: "ebpf",
+        summary: "Linux eBPF",
+        ptr_bits: 64u8,
+        endian: backend_sdk.Endian.Little,
+        default_ext: ".o",
+        supported_formats: ["o"],
+        wants_ir: true,
+        capabilities: backend_sdk.BackendCapabilities { exe: true },
+    }
+    assert external_backend_layout_triple(desc64) == blood.drive_core.host_target_triple()
+    assert external_backend_ptr_width(desc) == Option<compiler.PtrWidth>.Some(compiler.PtrWidth.B16)
+    assert external_backend_ptr_width(desc64) is Option.None
+}
+
+test "backend_spec_cacheable gates receipt and describe caching strictly to pure Stdio-only non-FFI backends" {
+    assert backend_spec_cacheable(bt_sample_spec())
+    assert backend_spec_cacheable(blood.drive_core.BackendSpec {
+        name: "pure",
+        source: blood.drive_core.DepSource.Path { path: "../p" },
+        caps: Option.Some([blood.drive_core.Cap.Stdio]),
+    })
+    assert !backend_spec_cacheable(blood.drive_core.BackendSpec {
+        name: "fs_b",
+        source: blood.drive_core.DepSource.Path { path: "../p" },
+        caps: Option.Some([blood.drive_core.Cap.Stdio, blood.drive_core.Cap.Fs]),
+    })
+    assert !backend_spec_cacheable(blood.drive_core.BackendSpec {
+        name: "ffi_b",
+        source: blood.drive_core.DepSource.Path { path: "../p" },
+        allow_ffi: true,
+    })
+}
+
+test "ExternalBuildReceipt round-trips through authenticated envelope and rejects tampering or key mismatch" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Snapshot } {
+        let dir = std.os.temp_dir(std.sys.temp_dir(), "blood-ext-rcpt")?
+        defer { let _ = try std.os.remove_all(dir) }
+
+        let no_prog: Option<backend_sdk.IrProgram> = Option.None
+        let k1 = external_backend_receipt_key(ExternalReceiptSpec { ext_name: "mcs51", tree_hash: "aaaa", entry: "demo.main", emit_format: "bin", opt_level: "" }, no_prog, [])
+        let k2 = external_backend_receipt_key(ExternalReceiptSpec { ext_name: "mcs51", tree_hash: "bbbb", entry: "demo.main", emit_format: "bin", opt_level: "" }, no_prog, [])
+        let k3 = external_backend_receipt_key(ExternalReceiptSpec { ext_name: "mcs51", tree_hash: "aaaa", entry: "demo.main", emit_format: "hex", opt_level: "" }, no_prog, [])
+        let k4 = external_backend_receipt_key(ExternalReceiptSpec { ext_name: "mcs51", tree_hash: "aaaa", entry: "demo.main", emit_format: "bin", opt_level: "s" }, no_prog, [])
+        assert k1.len() == 64u64 && k1 != k2 && k1 != k3 && k1 != k4
+
+        let rec = ExternalBuildReceipt {
+            protocol_version: backend_sdk.PROTOCOL_VERSION,
+            ir_schema_version: backend_sdk.IR_SCHEMA_VERSION,
+            receipt_key: k1.clone(),
+            backend_name: "mcs51",
+            emit_format: "bin",
+            opt_level: "",
+            code_bytes: 4u64,
+            data_bytes: 1u64,
+            summary: "4 ROM bytes",
+            diagnostics: [],
+            artifacts: [
+                backend_sdk.Artifact { suffix: "", bytes: [0x02u8, 0x00u8, 0x03u8, 0x22u8] },
+                backend_sdk.Artifact { suffix: ".map", bytes: std.bytes.of_str("; map\n") },
+            ],
+        }
+        external_backend_save_receipt(dir, k1, rec)
+        let loaded = external_backend_load_receipt(dir, k1)
+        assert loaded is Option.Some(r) && r.code_bytes == 4u64 && r.artifacts.len() == 2u64
+        assert external_backend_load_receipt(dir, k2) is Option.None
+
+        // Corrupting a single byte inside the stored receipt envelope fails closed.
+        let rpath = "$dir/backends/receipts/$k1"
+        let raw = std.sys.Fs.read(rpath)?
+        let last = raw.len() - 1u64
+        raw[last] = raw[last] ^ 0xffu8
+        let _ = std.sys.Fs.write_atomic(rpath, raw.view_of())?
+        assert external_backend_load_receipt(dir, k1) is Option.None
+
+        // Tampering with an unsafe path-traversal suffix inside a receipt is rejected.
+        let evil = ExternalBuildReceipt {
+            protocol_version: backend_sdk.PROTOCOL_VERSION,
+            ir_schema_version: backend_sdk.IR_SCHEMA_VERSION,
+            receipt_key: k3.clone(),
+            backend_name: "mcs51",
+            emit_format: "hex",
+            opt_level: "",
+            code_bytes: 1u64,
+            data_bytes: 0u64,
+            summary: "",
+            diagnostics: [],
+            artifacts: [
+                backend_sdk.Artifact { suffix: "", bytes: [0u8] },
+                backend_sdk.Artifact { suffix: "/../escape", bytes: [1u8] },
+            ],
+        }
+        external_backend_save_receipt(dir, k3, evil)
+        assert external_backend_load_receipt(dir, k3) is Option.None
+
+        // Receipts containing Error diagnostics are never replayed.
+        let err_rcpt = ExternalBuildReceipt {
+            protocol_version: backend_sdk.PROTOCOL_VERSION,
+            ir_schema_version: backend_sdk.IR_SCHEMA_VERSION,
+            receipt_key: k4.clone(),
+            backend_name: "mcs51",
+            emit_format: "bin",
+            opt_level: "s",
+            code_bytes: 1u64,
+            data_bytes: 0u64,
+            summary: "",
+            diagnostics: [backend_sdk.error_diag("bad op")],
+            artifacts: [backend_sdk.Artifact { suffix: "", bytes: [0u8] }],
+        }
+        external_backend_save_receipt(dir, k4, err_rcpt)
+        assert external_backend_load_receipt(dir, k4) is Option.None
+
+        // Empty default_ext falls back to supported_formats[0] rather than hardcoded "bin".
+        let elf_desc = backend_sdk.TargetDescriptor {
+            name: "myelf",
+            summary: "custom elf",
+            ptr_bits: 32u8,
+            default_ext: "",
+            supported_formats: ["elf"],
+        }
+        assert match external_backend_resolve_out("demo.main", "out_exe", elf_desc) {
+            .Ok((p, fmt)) => p == "out_exe" && fmt == "elf"
+            .Err(_) => false
+        }
+    }
+}
+
+test "backend_tree_digest_hex invalidates when transitive local Path dep or FFI C source changes" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Snapshot } {
+        let dir = std.os.temp_dir(std.sys.temp_dir(), "blood-ext-tree")?
+        defer { let _ = try std.os.remove_all(dir) }
+
+        let helper_dir = "$dir/isa_helper"
+        let bk_dir = "$dir/my_backend"
+        std.sys.Fs.make_dir_all(helper_dir)?
+        std.sys.Fs.make_dir_all(bk_dir)?
+        let _ = std.sys.Fs.write_atomic("$helper_dir/package.blood", std.bytes.of_str("Package {\n    name: \"isa_helper\"\n    caps: []\n}\n").view_of())?
+        let _ = std.sys.Fs.write_atomic("$helper_dir/lib.blood", std.bytes.of_str("namespace isa_helper;\npub fn op() -> u8 { 1u8 }\n").view_of())?
+        let _ = std.sys.Fs.write_atomic("$bk_dir/package.blood", std.bytes.of_str("Package {\n    name: \"my_backend\"\n    entry: \"my_backend.main\"\n    caps: [.Stdio]\n    deps: [Dep { name: \"isa_helper\", source: .Path { path: \"../isa_helper\" } }]\n}\n").view_of())?
+        let _ = std.sys.Fs.write_atomic("$bk_dir/main.blood", std.bytes.of_str("namespace my_backend;\npub fn main() -> u8 { 0u8 }\n").view_of())?
+        let _ = std.sys.Fs.write_atomic("$bk_dir/shim.c", std.bytes.of_str("int x = 1;\n").view_of())?
+
+        let disk = blood.drive_core.system_disk()
+        let mf = blood.drive_core.pkg_read_package(mut disk, "$bk_dir/package.blood")?
+        let deps = match backend_collect_local_deps(mut disk, dir, bk_dir, mf, Option.None) {
+            .Ok(ds) => ds
+            .Err(_) => { assert false; return }
+        }
+        assert deps.len() == 1u64 && deps[0].name == "isa_helper"
+
+        let id = blood.emit.BinaryIdentity.from_bytes([1u8, 2u8, 3u8], "")?
+        let h1 = match backend_tree_digest_hex(bk_dir, deps.view_of(), Option.None, false, id) { .Ok(h) => h, .Err(_) => { assert false; return } }
+        let h_ffi1 = match backend_tree_digest_hex(bk_dir, deps.view_of(), Option.None, true, id) { .Ok(h) => h, .Err(_) => { assert false; return } }
+
+        // Editing the transitive local helper invalidates the digest.
+        let _ = std.sys.Fs.write_atomic("$helper_dir/lib.blood", std.bytes.of_str("namespace isa_helper;\npub fn op() -> u8 { 2u8 }\n").view_of())?
+        let h2 = match backend_tree_digest_hex(bk_dir, deps.view_of(), Option.None, false, id) { .Ok(h) => h, .Err(_) => { assert false; return } }
+        assert h1 != h2
+
+        // Editing a `.c` file invalidates the digest when `include_ffi == true` (and leaves pure digest unchanged).
+        let _ = std.sys.Fs.write_atomic("$bk_dir/shim.c", std.bytes.of_str("int x = 2;\n").view_of())?
+        let h3 = match backend_tree_digest_hex(bk_dir, deps.view_of(), Option.None, false, id) { .Ok(h) => h, .Err(_) => { assert false; return } }
+        let h_ffi2 = match backend_tree_digest_hex(bk_dir, deps.view_of(), Option.None, true, id) { .Ok(h) => h, .Err(_) => { assert false; return } }
+        assert h3 == h2
+        assert h_ffi1 != h_ffi2
+    }
+}
+

@@ -362,6 +362,14 @@ priv fn decode_plain_core(
         d.lang = lang
         if kind_tag is DefTag.Fn { iface.push_bytes(bs[lang_at..r.at]) }
     }
+    if r.at < bs.len && bs[r.at] == BACKEND_ATTR_TRAILER {
+        let ba_at = r.at
+        if !backend_attr_tag_ok(kind_tag) { fail Malformed { at: ba_at } }
+        let attrs = read_backend_attrs(bs, mut r)?
+        d.backend_attrs = attrs
+        if kind_tag is DefTag.Fn { iface.push_bytes(bs[ba_at..r.at]) }
+        if kind_tag is DefTag.Const { full_stem.push_bytes(bs[ba_at..r.at]) }
+    }
     if r.at != bs.len || r.copy_at is Option.Some { fail Malformed { at: r.at } }
     if r.projected && r.use_cursor != r.uses.len() { fail Malformed { at: r.uses[r.use_cursor].at } }
     d.kind = kind
@@ -506,6 +514,82 @@ pub fn decode_stem(domain: str, bytes: Vec<u8>) -> blood.Hash {
 
 /// The byte that opens a definition's `@lang` trailer: its word, after the kind's own bytes.
 priv const LANG_TRAILER: u8 = 76u8
+
+/// Optional trailer byte (`'B'`) opening a definition's `@backend(...)` metadata list after any
+/// `@lang` trailer. Ends with `BACKEND_ATTR_END` (`0xB1`, non-zero) so `fn_export_name`'s
+/// trailing-zero fast path remains sound; omitted when empty so unannotated defs keep identical bytes.
+pub const BACKEND_ATTR_TRAILER: u8 = 66u8
+priv const BACKEND_ATTR_END: u8 = 0xB1u8
+
+priv fn backend_attr_tag_ok(tag: DefTag) -> bool {
+    tag is DefTag.Fn || tag is DefTag.Const || tag is DefTag.Struct || tag is DefTag.Enum
+}
+
+priv fn read_backend_attrs(bs: [u8], mut r: Reader) -> Vec<blood.BackendAttr> fails { Malformed } {
+    let start = r.at
+    if start >= bs.len || bs[start] != BACKEND_ATTR_TRAILER { fail Malformed { at: start } }
+    r.at = start + 1
+    let count = compound_count(bs, mut r)?
+    if count == 0 || count > 256u64 { fail Malformed { at: start } }
+    let out: Vec<blood.BackendAttr> = Vec.with_capacity<blood.BackendAttr>(count)
+    for _ in 0..count {
+        let arg_n = compound_count(bs, mut r)?
+        if arg_n == 0 || arg_n > 256u64 { fail Malformed { at: r.at } }
+        let args: Vec<blood.BackendAttrArg> = Vec.with_capacity<blood.BackendAttrArg>(arg_n)
+        for _ in 0..arg_n {
+            let key = item_text(bs, mut r)?
+            let vtag_at = r.at
+            let vtag = read_le(bs, mut r, 1)?.to_u8()
+            let value: blood.BackendAttrValue = match vtag {
+                1u8 => {
+                    let b = read_le(bs, mut r, 1)?.to_u8()
+                    if b > 1u8 { fail Malformed { at: vtag_at } }
+                    blood.BackendAttrValue.Bool { value: b == 1u8 }
+                }
+                2u8 => {
+                    let raw = read_le(bs, mut r, 8)?
+                    blood.BackendAttrValue.Int { value: raw.to_i64() }
+                }
+                3u8 => blood.BackendAttrValue.Str { value: item_text(bs, mut r)? }
+                _ => fail Malformed { at: vtag_at }
+            }
+            args.push(blood.BackendAttrArg { key, value })
+        }
+        out.push(blood.BackendAttr { args })
+    }
+    let end_at = r.at
+    if end_at >= bs.len || bs[end_at] != BACKEND_ATTR_END { fail Malformed { at: end_at } }
+    r.at = end_at + 1
+    out
+}
+
+priv fn put_backend_attrs(attrs: Vec<blood.BackendAttr>, mut out: Vec<u8>) fails { Malformed } {
+    if attrs.len() == 0 || attrs.len() > 256u64 { fail Malformed { at: out.len() } }
+    out.push(BACKEND_ATTR_TRAILER)
+    put_le(mut out, attrs.len(), 4)
+    for attr in attrs {
+        if attr.args.len() == 0 || attr.args.len() > 256u64 { fail Malformed { at: out.len() } }
+        put_le(mut out, attr.args.len(), 4)
+        for arg in attr.args {
+            put_item_text(arg.key, mut out)?
+            match arg.value {
+                blood.BackendAttrValue.Bool { value } => {
+                    out.push(1u8)
+                    out.push(if value { 1u8 } else { 0u8 })
+                }
+                blood.BackendAttrValue.Int { value } => {
+                    out.push(2u8)
+                    put_le(mut out, value.to_u64(), 8)
+                }
+                blood.BackendAttrValue.Str { value } => {
+                    out.push(3u8)
+                    put_item_text(value, mut out)?
+                }
+            }
+        }
+    }
+    out.push(BACKEND_ATTR_END)
+}
 
 /// The byte that opens a const's `@export("NAME")` row, after its budget row. Written only
 /// when present, so every const without one keeps its bytes; distinct from `LANG_TRAILER`.
@@ -760,6 +844,17 @@ pub fn encode_into(d: blood.Def, mut out: Vec<u8>) fails { Unsupported, Malforme
         if !lang_ok { fail Malformed { at: out.len() } }
         out.push(LANG_TRAILER); put_item_text(d.lang, mut out)?
     }
+    if d.backend_attrs.len() != 0 {
+        let ba_ok: bool = if def_kind_tag(d.kind) is Option.Some { value: tag } { backend_attr_tag_ok(tag) } else { false }
+        if !ba_ok { fail Malformed { at: out.len() } }
+        put_backend_attrs(d.backend_attrs, mut out)?
+    }
+}
+
+/// Fast O(1) sound pre-filter: returns `false` only when `canon` definitely carries no
+/// `@backend(...)` trailer. Callers still hydrate `Def` when `true`.
+pub fn has_backend_attrs_tail(canon: [u8]) -> bool {
+    canon.len > 0 && canon[canon.len - 1] == BACKEND_ATTR_END
 }
 
 /// One encoding of every `DefRef` row (`put_ref_raw`): a tag byte, plus a 32-byte hash for

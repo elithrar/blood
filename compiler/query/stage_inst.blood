@@ -126,12 +126,16 @@ fn bake_node(types: blood.Types, ty: blood.TyId, bits: u64) -> Option<compiler.B
     Option<compiler.BirConstNode>.None
 }
 
-fn eval_world(target: str) -> blood.eval.World {
+fn eval_world_for(target: str, ptr_width: compiler.PtrWidth) -> blood.eval.World {
     blood.eval.World {
         defs: Map.new(), docs: Map.new(), blobs: Map.new(), target_os: blood.eval.interp_guest_os(target),
-        ptr_width: blood.eval.interp_guest_ptr_width(target),
+        ptr_width,
         names: blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: Map.new() }
     }
+}
+
+fn eval_world(target: str) -> blood.eval.World {
+    eval_world_for(target, blood.eval.interp_guest_ptr_width(target))
 }
 
 /// The VM decodes aggregate results by following slots relative to each requested
@@ -262,7 +266,7 @@ priv fn bake_expand_failed(fault: ExpandFault) -> Vec<blood_core.Output> {
 
 /// Non-literal consts run as solved, zero-argument BIR initializers. The same
 /// bounded VM handles aggregate values, dependent bakes and function calls.
-priv fn bake_run<R: blood_core.Reads + FrontReads>(mut ctx: R, row: FrontSigRow, ty: blood.TyId, label: str, triple: str, cone: CloseCone, runtime_policy: blood.link.RuntimePolicy = .Require) -> BakeOutcome fails { blood_core.ReadFault } {
+priv fn bake_run<R: blood_core.Reads + FrontReads>(mut ctx: R, row: FrontSigRow, ty: blood.TyId, label: str, triple: str, ptr_width: compiler.PtrWidth, cone: CloseCone, runtime_policy: blood.link.RuntimePolicy = .Require) -> BakeOutcome fails { blood_core.ReadFault } {
     let own = as_id(row.lin)
     let total_reqs = 1 + cone.bakes.len()
     let reqs = Vec.with_capacity<ConstEvalRequest>(total_reqs)
@@ -287,7 +291,7 @@ priv fn bake_run<R: blood_core.Reads + FrontReads>(mut ctx: R, row: FrontSigRow,
         } catch { fault => record_need(mut ctx, mut waiting, fault)? }
     }
     if waiting is .Some(fault) { fail fault }
-    let world = eval_world(triple)
+    let world = eval_world_for(triple, ptr_width)
     let layout_roots = Vec.with_capacity<blood_core.DefId>(total_reqs)
     layout_roots.push(own)
     for d in cone.bakes { layout_roots.push(d) }
@@ -322,7 +326,7 @@ priv fn bake_cone<R: blood_core.Reads + FrontReads>(mut ctx: R, row: FrontSigRow
         InstLimit.Budget { call, budget } => return close_budget_refused(mut ctx, call, budget)?
         InstLimit.ProviderCycle { call } => return close_provider_cycle_refused(mut ctx, call)?
     }
-    match bake_run(mut ctx, row, ty, label, target.triple, cone)? {
+    match bake_run(mut ctx, row, ty, label, target.triple, target.resolved_ptr_width(), cone)? {
         .Final { outputs } => outputs
         .RetryWider { outputs } => outputs
     }
@@ -456,7 +460,7 @@ fn bake_cone_needs(cone: CloseCone, mut unit_bits: Map<blood.Hash, Option<u64>>)
 fn bake_narrow<R: blood_core.Reads + FrontReads>(mut ctx: R, row: FrontSigRow, ty: blood.TyId, label: str, target: CloseTarget, seed: u64, mut unit_bits: Map<blood.Hash, Option<u64>>) -> Option<Vec<blood_core.Output>> fails { blood_core.ReadFault } {
     let own = as_id(row.lin)
     let want = seed
-    let narrow = CloseTarget { triple: target.triple.clone() }
+    let narrow = CloseTarget { triple: target.triple.clone(), ptr_width: target.ptr_width }
     loop {
         narrow.runtime = bake_runtime_for(target.runtime, want)
         let cone = try { bake_walk(mut ctx, own, narrow)? } catch {
@@ -475,7 +479,7 @@ fn bake_narrow<R: blood_core.Reads + FrontReads>(mut ctx: R, row: FrontSigRow, t
             want = want | found
             continue
         }
-        match bake_run(mut ctx, row, ty, label, target.triple, cone)? {
+        match bake_run(mut ctx, row, ty, label, target.triple, target.resolved_ptr_width(), cone)? {
             .Final { outputs } => return .Some(outputs)
             .RetryWider { .. } => return .None
         }
@@ -508,7 +512,7 @@ priv fn bake_runtime_kind(names: Option<Set<str>>) -> BakeRuntime {
 priv fn bake_vm<R: blood_core.Reads + FrontReads>(mut ctx: R, row: FrontSigRow, ty: blood.TyId, label: str, target: CloseTarget, runtime: BakeRuntime) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
     let own = as_id(row.lin)
     if !(runtime is .Invalid) {
-        let bare = CloseTarget { triple: target.triple.clone() }
+        let bare = CloseTarget { triple: target.triple.clone(), ptr_width: target.ptr_width }
         let cone = try { bake_walk(mut ctx, own, bare)? } catch {
             blood_core.ReadFault.Need(p) => fail blood_core.ReadFault.Need(p)
             blood_core.ReadFault.Unavailable => fail blood_core.ReadFault.Unavailable
@@ -524,7 +528,7 @@ priv fn bake_vm<R: blood_core.Reads + FrontReads>(mut ctx: R, row: FrontSigRow, 
         let run_bare = runtime is .Whole || bake_cone_needs(cone, mut unit_bits) is .Some(_)
         if run_bare {
             let policy: blood.link.RuntimePolicy = if runtime is .Whole { .OmitImplicit } else { .Require }
-            match bake_run(mut ctx, row, ty, label, target.triple, cone, policy)? {
+            match bake_run(mut ctx, row, ty, label, target.triple, target.resolved_ptr_width(), cone, policy)? {
                 .Final { outputs } => return outputs
                 .RetryWider { .. } => ()
             }
@@ -769,7 +773,7 @@ fn bake_direct(def: blood.Hash, tree: blood.TyTree, world: blood.eval.World, env
 /// A named type also reads the const's signature closure and lays out its nominals as the VM path
 /// does (`bake_layouts`). The ops `bake_direct_op` takes build no buffer, function or runtime cell,
 /// so an enum's cell glue is the one buffer need its unit can raise, and only a named type carries one.
-fn bake_direct_at<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core.DefId, row: FrontSigRow, ty: blood.TyId, triple: str) -> Option<BakedWire> fails { blood_core.ReadFault } {
+fn bake_direct_at<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core.DefId, row: FrontSigRow, ty: blood.TyId, triple: str, ptr_width: compiler.PtrWidth) -> Option<BakedWire> fails { blood_core.ReadFault } {
     let tree = blood.detach_ty(row.sig.types, ty)
     if !bake_direct_shape(tree.types) { return Option<BakedWire>.None }
     let key = DevKey { id }
@@ -777,7 +781,7 @@ fn bake_direct_at<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core.D
     let named = for t in tree.types.nodes { if t is .Named { break true } } else { false }
     let glue = if named { blood.link.rt_str_flush_bits() | blood.link.rt_buf_flush_bits() } else { blood.link.rt_str_flush_bits() }
     if body.id != close_identity(id) || (bake_bir_type_bits(body.unit.types) & ~glue) != 0u64 { return Option<BakedWire>.None }
-    let world = eval_world(triple)
+    let world = eval_world_for(triple, ptr_width)
     // An unnamed const keeps no rows, so any struct or enum its body builds leaves the bake to the VM.
     let env = blood.Sigs.empty()
     let ref_rows: Vec<Option<u64>> = []
@@ -813,11 +817,11 @@ pub fn stage_bake<R: blood_core.Reads + FrontReads>(mut ctx: R, product: blood_c
         return [blood_core.Output { facet: .BakedValue, answer: .Ready(blood_core.packed(out)) }]
     }
     let runtime = runtime_target(mut ctx)?
-    let target = CloseTarget { triple: move host.triple, runtime }
+    let target = CloseTarget { triple: move host.triple, runtime, ptr_width: .Some(host.ptr_width) }
     // A literal initializer needs no link or VM when every runtime helper is bound (so a link
     // could not have refused it for a missing one).
     let rt_kind = bake_runtime_kind(bake_runtime_names(target.runtime))
-    if rt_kind is .Whole && bake_direct_at(mut ctx, id, row, ty, target.triple)? is .Some(out) {
+    if rt_kind is .Whole && bake_direct_at(mut ctx, id, row, ty, target.triple, host.ptr_width)? is .Some(out) {
         return [blood_core.Output { facet: .BakedValue, answer: .Ready(blood_core.packed(out)) }]
     }
     bake_vm(mut ctx, row, ty, label, target, rt_kind)?

@@ -613,7 +613,7 @@ priv fn c_check_handle_addr(
 ) {
     match pw {
         .B64 => inst_ir3(mut out, fe, "  %~0bad_~1 = icmp eq i64 ~2, 0", pfx, nid, addr)
-        .B32 => {
+        .B32 | .B16 => {
             inst_ir3(mut out, fe, "  %~0z_~1 = icmp eq i64 ~2, 0", pfx, nid, addr)
             inst_ir3(mut out, fe, "  %~0hi_~1 = icmp ugt i64 ~2, 4294967295", pfx, nid, addr)
             inst_ir2(mut out, fe, "  %~0bad_~1 = or i1 %~0z_~1, %~0hi_~1", pfx, nid)

@@ -30,7 +30,7 @@ priv fn pkg_cli_has_dep(deps: Vec<blood.drive_core.DepSpec>, name: str) -> bool 
 
 /// Update an existing `package.lock` on text change; create one only when external deps exist.
 priv fn pkg_cli_lock_changed(orig_lock: Option<Vec<u8>>, prior_text: str, new_lock_text: str, lock: blood.drive_core.PackageLock) -> bool {
-    if orig_lock is .Some { new_lock_text != prior_text } else { lock.deps.len() > 0 }
+    if orig_lock is .Some { new_lock_text != prior_text } else { lock.deps.len() > 0 || lock.backends.len() > 0 }
 }
 
 priv struct PkgEditPrepared {
@@ -38,6 +38,7 @@ priv struct PkgEditPrepared {
     priv in_ws: bool
     priv ws_members: Vec<blood.drive_core.PkgFound>
     priv root_name: str
+    priv declared_backends: Vec<blood.drive_core.BackendSpec>
     priv outcome: blood.drive_core.ManifestEditOutcome
     priv ws_override: blood.drive_core.ManifestWorkspaceOverride
     priv all_local: Vec<blood.drive_core.PkgFound>
@@ -71,6 +72,9 @@ priv fn pkg_cli_prepare_add_with(
     let in_ws = snap.vouched
     let ws_members = snap.found.clone()
     let root_name = snap.root_name.clone()
+    let declared_backends = try { blood.drive_core.manifest_declared_backends(snap)? } catch {
+        err => fail pkg_workspace_fault(err)
+    }
     let dep = pkg_normalize_add_spec(req, in_ws, ws_members, root_name)?
     if dep.source is .Path {
         let rebased = pkg_cli_rebase_local_path(origin, ws_root, snap.all_local, req.spec)?
@@ -110,7 +114,7 @@ priv fn pkg_cli_prepare_add_with(
     } else {
         ([], Option.None)
     }
-    let edit = PkgEditPrepared { orig_manifest, in_ws, ws_members, root_name, outcome, ws_override, all_local, had_lock, prior_text, prior_lock, ws_guards, exp_dirs }
+    let edit = PkgEditPrepared { orig_manifest, in_ws, ws_members, root_name, declared_backends, outcome, ws_override, all_local, had_lock, prior_text, prior_lock, ws_guards, exp_dirs }
     PkgAddPrepared { edit, dep, existed }
 }
 
@@ -143,7 +147,7 @@ priv fn exec_pkg_add(start_dir: str, req: PkgAddRequest, frozen: bool, offline: 
         }
         let PkgAddPrepared { edit, dep, existed } = prep
         let PkgEditPrepared {
-            orig_manifest, in_ws, ws_members, root_name, outcome, ws_override,
+            orig_manifest, in_ws, ws_members, root_name, declared_backends, outcome, ws_override,
             all_local, had_lock, prior_text, prior_lock, ws_guards, exp_dirs,
         } = edit
         let root_entry = pkg_cli_root_entry(ws_override.root_pkg)
@@ -193,6 +197,11 @@ priv fn exec_pkg_add(start_dir: str, req: PkgAddRequest, frozen: bool, offline: 
         )? {
             PkgGateResult.Ready { lock, .. } => lock
             PkgGateResult.Blocked { rendered } => return rendered
+        }
+        if declared_backends.len() > 0u64 {
+            let bpass = PkgCheckouts { offline }
+            defer { pkg_checkouts_drop(bpass) }
+            lock.backends = pkg_resolve_backends(declared_backends, cache, prior_lock, PkgPriorPolicy.Sticky, mut bpass)?
         }
         let new_lock_text = blood.drive_core.render_package_lock(lock)
         let lock_changed = pkg_cli_lock_changed(orig_lock, prior_text, new_lock_text, lock)
@@ -313,6 +322,9 @@ priv fn pkg_cli_prepare_remove_with(
     let before_members = snap.found.clone()
     let before_grants = snap.grant.grants.clone()
     let root_name = snap.root_name.clone()
+    let declared_backends = try { blood.drive_core.manifest_declared_backends(snap)? } catch {
+        err => fail pkg_workspace_fault(err)
+    }
     let ws_override = try {
         blood.drive_core.manifest_workspace_override_snapshot(ws_root, snap, manifest_path, edited_pkg)?
     } catch {
@@ -379,7 +391,7 @@ priv fn pkg_cli_prepare_remove_with(
         ([], Option.None)
     }
     let edit = PkgEditPrepared {
-        orig_manifest, in_ws, ws_members: before_members, root_name, outcome, ws_override,
+        orig_manifest, in_ws, ws_members: before_members, root_name, declared_backends, outcome, ws_override,
         all_local, had_lock, prior_text, prior_lock, ws_guards, exp_dirs,
     }
     PkgRemovePrepared { edit, before_grants, extra_edits, pruned_grants }
@@ -412,7 +424,7 @@ priv fn exec_pkg_remove(start_dir: str, req: PkgRemoveRequest, frozen: bool, off
         }
         let PkgRemovePrepared { edit, before_grants, extra_edits, pruned_grants } = prep
         let PkgEditPrepared {
-            orig_manifest, in_ws, ws_members: before_members, root_name, outcome, ws_override,
+            orig_manifest, in_ws, ws_members: before_members, root_name, declared_backends, outcome, ws_override,
             all_local, had_lock, prior_text, prior_lock, ws_guards, exp_dirs,
         } = edit
         let root_entry = pkg_cli_root_entry(ws_override.root_pkg)
@@ -452,6 +464,11 @@ priv fn exec_pkg_remove(start_dir: str, req: PkgRemoveRequest, frozen: bool, off
         )? {
             PkgGateResult.Ready { lock, .. } => lock
             PkgGateResult.Blocked { rendered } => return rendered
+        }
+        if declared_backends.len() > 0u64 {
+            let bpass = PkgCheckouts { offline: false }
+            defer { pkg_checkouts_drop(bpass) }
+            lock.backends = pkg_resolve_backends(declared_backends, cache, prior_lock, PkgPriorPolicy.Sticky, mut bpass)?
         }
         let new_lock_text = blood.drive_core.render_package_lock(lock)
         let lock_changed = pkg_cli_lock_changed(orig_lock, prior_text, new_lock_text, lock)
@@ -496,6 +513,9 @@ priv fn exec_pkg_update(start_dir: str, req: PkgUpdateRequest, frozen: bool, off
             pkg_with_commit_lock<PkgWsLockSnapshot>(ws_root, || { pkg_cli_snapshot_ws_and_lock(ws_root, lock_path, true)? })?
         }
         let snap = prep.ws
+        let declared_backends = try { blood.drive_core.manifest_declared_backends(snap)? } catch {
+            err => fail pkg_workspace_fault(err)
+        }
         let root = snap.grant
         let had_lock = prep.had_lock
         let prior_text = prep.prior_text
@@ -508,6 +528,8 @@ priv fn exec_pkg_update(start_dir: str, req: PkgUpdateRequest, frozen: bool, off
                 let exists = (pkg_locked_by_name(prior_lock, target) is Option.Some { .. })
                     || (for d in root.deps { if pkg_dep_is_external(d.source) && d.name == target { break true } } else { false })
                     || (for d in root.test_deps { if pkg_dep_is_external(d.source) && d.name == target { break true } } else { false })
+                    || (for b in prior_lock.backends { if b.name == target { break true } } else { false })
+                    || (for b in declared_backends { if b.name == target { break true } } else { false })
                 if !exists {
                     if pkg_cli_has_dep(root.deps, target) || pkg_cli_has_dep(root.test_deps, target) {
                         fail PkgFault { why: "cannot update local dependency '$target' (not tracked in package.lock)" }
@@ -518,7 +540,11 @@ priv fn exec_pkg_update(start_dir: str, req: PkgUpdateRequest, frozen: bool, off
                 for d in prior_lock.deps {
                     if d.name != target { kept.push(d.clone()) }
                 }
-                blood.drive_core.PackageLock { deps: kept, ..prior_lock.clone() }
+                let kept_b: Vec<blood.drive_core.LockedDep> = []
+                for b in prior_lock.backends {
+                    if b.name != target { kept_b.push(b.clone()) }
+                }
+                blood.drive_core.PackageLock { deps: kept, backends: kept_b, ..prior_lock.clone() }
             }
             Option.None => blood.drive_core.PackageLock {}
         }
@@ -538,6 +564,11 @@ priv fn exec_pkg_update(start_dir: str, req: PkgUpdateRequest, frozen: bool, off
         )? {
             PkgGateResult.Ready { lock, after_ext, requested } => (lock, after_ext, requested)
             PkgGateResult.Blocked { rendered } => return rendered
+        }
+        if declared_backends.len() > 0u64 {
+            let bpass = PkgCheckouts { offline }
+            defer { pkg_checkouts_drop(bpass) }
+            lock.backends = pkg_resolve_backends(declared_backends, cache, prior_for_resolve, PkgPriorPolicy.Sticky, mut bpass)?
         }
         let new_lock_text = blood.drive_core.render_package_lock(lock)
         let lock_changed = pkg_cli_lock_changed(orig_lock, prior_text, new_lock_text, lock)
@@ -970,7 +1001,11 @@ priv fn exec_pkg_info(start_dir: str, name: str, fmt: blood.diag.RenderFormat) -
         }
         let (_, _, lock) = pkg_cli_read_opt_lock(lock_path)?
         let cache = pkg_cli_readonly_cache(ws_root, lock)?
-        let info = match pkg_locked_by_name(lock, name) {
+        let locked_hit = match pkg_locked_by_name(lock, name) {
+            Option.Some(d) => Option.Some(d)
+            Option.None => for b in lock.backends { if b.name == name { break Option.Some(b.clone()) } } else { Option.None }
+        }
+        let info = match locked_hit {
             Option.Some(d) => {
                 let offline_m = pkg_cli_offline_manifest(cache, d.hash)
                 let (cached, cache_path, src, entry, ffi_summary, deps, test_deps): (bool, str, str, str, str, Vec<str>, Vec<str>) = match offline_m {

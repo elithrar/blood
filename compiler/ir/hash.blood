@@ -185,6 +185,12 @@ pub fn Hash.def(h: Hash) -> compiler.DefHash {
 /// Domain tag authenticating individual 8 KiB chunks of `std.proof` hint slabs and `std.front`.
 pub const STD_PROOF_CHUNK_DOMAIN: str = "blood.query.std-proof-chunk.v1"
 
+/// Domain tags for pluggable external backend source-tree digests, Describe envelopes, and receipts.
+pub const EXT_BACKEND_TREE_DOMAIN: str = "blood.pluggable-backend.v2"
+pub const EXT_BACKEND_DESCRIBE_DOMAIN: str = "blood.drive.ext-describe.v1"
+pub const EXT_BACKEND_RECEIPT_DOMAIN: str = "blood.ext-receipt.v1"
+pub const EXT_BACKEND_ARTIFACT_DOMAIN: str = "blood.drive.ext-artifact.v1"
+
 /// Reusable domain-separated BLAKE3 hasher for indexed wire chunks. Kept non-`Copy` because
 /// `std.hash.Blake3` holds the full chaining-value stack (~1.9 KiB).
 pub struct ChunkHasher {

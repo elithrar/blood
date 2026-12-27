@@ -92,6 +92,12 @@ priv fn parse_member_body(bs: [u8], g: blood.GroupMember, mut r: Reader, mut d: 
         DefTag.Struct | DefTag.Enum => read_nominal(kind, bs, mut r, mut d)?
         _ => fail Malformed { at: 0 }
     }
+    if r.at < bs.len && bs[r.at] == BACKEND_ATTR_TRAILER {
+        let ba_at = r.at
+        let attrs = read_backend_attrs(bs, mut r)?
+        d.backend_attrs = attrs
+        if kind is DefTag.Fn { iface.push_bytes(bs[ba_at..r.at]) }
+    }
     if r.at != bs.len || !groupable(d) { fail Malformed { at: r.at } }
     if r.projected && r.use_cursor != r.uses.len() { fail Malformed { at: r.uses[r.use_cursor].at } }
     if r.member_uses.len() > 0 {
@@ -145,6 +151,9 @@ pub fn put_member(d: blood.Def) -> Vec<u8> fails { Unsupported, Malformed } {
     put_le(mut out, g.index.to_u64(), 4)
     put_le(mut out, g.count.to_u64(), 4)
     match d.kind { blood.DefKind.Fn { func } => put_fn_at(d, func, mut out, 0)?, _ => put_nominal(d, mut out)? }
+    if d.backend_attrs.len() != 0 {
+        put_backend_attrs(d.backend_attrs, mut out)?
+    }
     // Any emitted subset of targets is bounded by `d.refs.len()`; when wider, re-parse the emitted
     // body so `slot_rows_ok` checks only the union of actually referenced external and sibling targets.
     if !blood.slot_rows_ok(d.refs.len()) {
