@@ -592,6 +592,46 @@ priv fn qv2_render_check_fault(
 priv fn qv2_run_with_warnings(raw_inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile, opts: Qv2RunOpts, mut warnings: Vec<str>, mut observed_cc: Option<ObservedBuildCc>) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
     let db = raw_inv.db.clone()
     let fmt = raw_inv.format
+    if raw_inv.cmd is .Build { entry, out, target, kind, emit_ir, dev, symbols, trap, no_fallback, state_type, emit_header, rt_prefix, lto, pgo, opt, sanitizer, wasm_stack_size, frame_pointer, tune_cpu, target_features } &&
+        (try blood.drive_core.BuildTarget.parse(target)).ok() is .Some(bt) &&
+        bt.backend() is blood.drive_core.TargetBackend.DirectMcs51 {
+        let caps = bt.capabilities()
+        let kind_ok = match kind {
+            blood.drive_core.LinkKind.Executable => caps.exe,
+            blood.drive_core.LinkKind.StaticLib => caps.staticlib,
+            blood.drive_core.LinkKind.CDylib => caps.cdylib,
+            blood.drive_core.LinkKind.Dylib => caps.dylib,
+            blood.drive_core.LinkKind.HostExport => caps.host_export,
+        }
+        if wasm_stack_size is .Some(_) || frame_pointer is .Some(_) || tune_cpu is .Some(_) || target_features is .Some(_) ||
+            !kind_ok || (emit_ir && !caps.emit_ir) || dev || !(symbols is .Off) || !(trap is .Blame) || no_fallback ||
+            state_type is .Some(_) || (emit_header is .Some(_) && !caps.emit_header) || rt_prefix != "" ||
+            (lto is .Some(_) && !caps.lto) || (pgo is .Some(_) && !caps.pgo) ||
+            (opt is .Some(_) && !caps.opt) || (!(sanitizer is .None) && !caps.sanitizers) {
+            return cli_usage_refusal("mcs51 supports firmware builds without host link, IR or optimization flags", fmt)
+        }
+        if !entry.ends_with(".blood") || out == entry || out.ends_with(".blood") {
+            return cli_usage_refusal("use blood build --target mcs51 program.blood -o firmware.bin", fmt)
+        }
+        let units = match mcs51_collect_units(entry) {
+            .Ok(list) => list
+            .Err(reason) => return cli_usage_refusal(reason, fmt)
+        }
+        let check_names: Vec<str> = []
+        let flavor = std.path.host_flavor()
+        let parent = (try std.path.parent_in(flavor, entry)).ok() ?? ""
+        for u in units {
+            let p = if parent.is_empty() || parent == "." { u.name.clone() } else { "$parent/${u.name}" }
+            check_names.push(p)
+        }
+        let check = CliInvocation { cmd: Command.Check { names: check_names }, verb: "check", ..raw_inv.clone() }
+        let accepted = qv2_run_with_warnings(check, root, mut lib, identity, mut prof, opts, mut warnings, mut observed_cc)?
+        if accepted.code != 0u8 { return accepted }
+        let path = if out == "" {
+            cli_build_default_out(entry, kind, target) ?? return cli_usage_refusal("pass -o OUT for the firmware image", fmt)
+        } else { out.clone() }
+        return mcs51_output(entry, path, units, fmt)
+    }
     let can_retry = raw_inv.cmd is .Check { .. } && !raw_inv.read_only_store && db != ""
         && !(opts.script_source is .Some(s) && s.default_ns != "")
     let base_warnings = warnings.len()

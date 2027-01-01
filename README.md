@@ -64,6 +64,8 @@ On macOS and Linux, `blood update` installs the latest release, and Blood can do
 
 Starting in v0.0.23, Blood keeps its cache outside your projects, in `~/.cache/blood` (`%LOCALAPPDATA%\blood\cache` on Windows). See [how to move, limit or clear it](docs/compiler-workflow.md#the-cache).
 
+This fork also supports [building bare-metal 8051 and 8052 programs](docs/mcs51.md) with `blood build --target mcs51`.
+
 ## Examples
 
 Paste an example at the end of `main.blood` in the `hello` project and run `blood test`.

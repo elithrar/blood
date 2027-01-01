@@ -1,0 +1,383 @@
+namespace blood.mcs51;
+
+priv fn trap_if(mut g: Generator, op: Vec<u64>) {
+    g.trap = true
+    branch(mut g, op, ".trap")
+}
+
+/// Accumulate each unsigned 8x8 partial product from low to high. In checked
+/// mode every partial sum is monotone, so a carry past the result is fatal.
+priv fn multiply(mut g: Generator, dst: Value, left: Value, right: Value) fails { Fault } {
+    let a = stable_operand(mut g, left)?
+    let b = stable_operand(mut g, right)?
+    if dst.width == 1 {
+        if g.wrap {
+            let x = byte_at(a, 0)
+            let y = byte_at(b, 0)
+            let factor: u64 = if y >= IMM { y - IMM } else if x >= IMM { x - IMM } else { 0 }
+            let src: u64 = if y >= IMM { x } else { y }
+            if factor == 2 {
+                load(mut g, src)?
+                emit(mut g, [0x25, ACC])
+                store(mut g, dst.addr)?
+                return
+            }
+            if factor == 16 {
+                load(mut g, src)?
+                emit(mut g, [0xc4])
+                emit(mut g, [0x54, 0xf0])
+                store(mut g, dst.addr)?
+                return
+            }
+        }
+        move_byte(mut g, BREG, byte_at(b, 0))?
+        load(mut g, byte_at(a, 0))?
+        emit(mut g, [0xa4])
+        if !g.wrap { trap_if(mut g, [0x20, 0xd2]) }
+        store(mut g, dst.addr)?
+        return
+    }
+    let product = allocate(mut g, dst.width)?
+    assign(mut g, product, immediate(0, 1))?
+    for i in 0..a.width {
+        let x = byte_at(a, i)
+        if x == IMM { continue }
+        for j in 0..b.width {
+            let y = byte_at(b, j)
+            if y == IMM || (i + j >= dst.width && g.wrap) { continue }
+            move_byte(mut g, BREG, y)?
+            load(mut g, x)?
+            emit(mut g, [0xa4])
+            if i + j >= dst.width {
+                alu(mut g, 0x44, BREG)?
+                trap_if(mut g, [0x70])
+                continue
+            }
+            if !g.wrap && i + j + 1 == dst.width { trap_if(mut g, [0x20, 0xd2]) }
+            alu(mut g, 0x24, product.addr + i + j)?
+            store(mut g, product.addr + i + j)?
+            for k in i + j + 1..dst.width {
+                load(mut g, if k == i + j + 1 { BREG } else { IMM })?
+                alu(mut g, 0x34, product.addr + k)?
+                store(mut g, product.addr + k)?
+            }
+            if !g.wrap { trap_if(mut g, [0x40]) }
+        }
+    }
+    assign(mut g, dst, product)?
+}
+
+priv fn divide_byte(mut g: Generator, high: u64, divisor: u64) fails { Fault } {
+    if divisor == IMM { fail problem(g, "division by zero") }
+    if divisor < IMM {
+        load(mut g, divisor)?
+        trap_if(mut g, [0x60])
+        store(mut g, BREG)?
+        load(mut g, high)?
+    } else {
+        load(mut g, high)?
+        move_byte(mut g, BREG, divisor)?
+    }
+    emit(mut g, [0x84])
+}
+
+/// DIV AB produces both results. Match adjacent assignments before allocating
+/// temporaries so the quotient and remainder can go straight to their slots.
+priv fn divide_pair(tree: blood.Surface, mut g: Generator, first: blood.SurfaceExprId, second: blood.SurfaceExprId) -> bool fails { Fault } {
+    let .Assign { place: dst, value: quotient } = tree.exprs[first.index()].kind else { return false }
+    let .Binary { op: .Div, lhs, rhs } = tree.exprs[quotient.index()].kind else { return false }
+    let .Assign { place: other, value: remainder } = tree.exprs[second.index()].kind else { return false }
+    let .Binary { op: .Rem, lhs: num, rhs: den } = tree.exprs[remainder.index()].kind else { return false }
+    let .Some(a) = simple(tree, g, lhs)? else { return false }
+    let .Some(b) = simple(tree, g, rhs)? else { return false }
+    let .Some(x) = simple(tree, g, num)? else { return false }
+    let .Some(y) = simple(tree, g, den)? else { return false }
+    if a.addr != x.addr || b.addr != y.addr { return false }
+    // Reads of ports and special registers must stay distinct. Direct RAM
+    // below 20h can alias any of the four register banks.
+    for v in [a, b, x, y] {
+        if v.width != 1 || (v.addr < IMM && (v.addr < 0x20 || v.addr >= 0x80)) { return false }
+    }
+    let q = place(tree, g, dst)?
+    let r = place(tree, g, other)?
+    for v in [q, r] {
+        if v.width != 1 || !(bank(v.addr) || (v.addr >= 0x20 && v.addr < 0x80)) { return false }
+    }
+    if q.addr == a.addr || q.addr == b.addr || q.addr == r.addr { return false }
+    g.line = line_of(g, tree.exprs[first.index()].span.lo)
+    divide_byte(mut g, a.addr, b.addr)?
+    store(mut g, q.addr)?
+    g.line = line_of(g, tree.exprs[second.index()].span.lo)
+    move_byte(mut g, r.addr, BREG)?
+    if bank(q.addr) { g.acc_copy = .Some((q.addr, g.parts.len())) }
+    true
+}
+
+/// Start with the most significant dividend byte. A holds the quotient
+/// and B the remainder. For divisors above 255 these are always 0 and high.
+priv fn divide_high(mut g: Generator, high: u64, b: Value) fails { Fault } {
+    if b.width == 1 { divide_byte(mut g, high, b.addr)?; return }
+    let ready = fresh(mut g)
+    if b.addr < IMM {
+        let wide = fresh(mut g)
+        test_byte(mut g, Value { addr: b.addr + 1, width: b.width - 1 }, true, wide)?
+        divide_byte(mut g, high, b.addr)?
+        transfer(mut g, .Jump, ready)
+        mark(mut g, wide)
+    }
+    move_byte(mut g, BREG, high)?
+    load(mut g, IMM)?
+    mark(mut g, ready)
+}
+
+/// XCH preserves carry and keeps the byte remainder in A between iterations.
+/// Only the private quotient bytes are exchanged with the accumulator.
+priv fn divide_byte_bit(mut g: Generator, low: Value, b: Value, smaller: str) fails { Fault } {
+    for i in 0..low.width {
+        emit(mut g, [0xc5, low.addr + i])
+        if i == 0 { emit(mut g, [0x25, ACC]) } else { emit(mut g, [0x33]) }
+        emit(mut g, [0xc5, low.addr + i])
+    }
+    emit(mut g, [0x33])
+    // The shifted remainder is at most 2*d - 1. A ninth bit guarantees
+    // subtraction, but must be cleared before SUBB interprets it as a borrow.
+    let ninth = b.addr < IMM || b.addr - IMM > 128
+    let subtract = fresh(mut g)
+    if ninth { branch(mut g, [0x40], subtract) }
+    let compare = compare_bytes(g, Value { addr: ACC }, b)?
+    compare.push(0) // CJNE sets CY without changing A.
+    emit(mut g, compare)
+    branch(mut g, [0x40], smaller)
+    if ninth {
+        mark(mut g, subtract)
+        emit(mut g, [0xc3])
+    }
+    alu(mut g, 0x94, b.addr)?
+}
+
+priv fn divide_wide_bit(mut g: Generator, r: Value, b: Value, smaller: str) fails { Fault } {
+    let difference = allocate(mut g, r.width)?
+    for i in 0..r.width {
+        load(mut g, r.addr + i)?
+        emit(mut g, [0x33])
+        store(mut g, r.addr + i)?
+    }
+    emit(mut g, [0xc3])
+    for i in 0..r.width {
+        load(mut g, r.addr + i)?
+        alu(mut g, 0x94, byte_at(b, i))?
+        store(mut g, difference.addr + i)?
+    }
+    branch(mut g, [0x40], smaller)
+    assign(mut g, r, difference)?
+}
+
+priv fn divide(mut g: Generator, dst: Value, left: Value, right: Value, remainder: bool) fails { Fault } {
+    let a = stable_operand(mut g, left)?
+    let b = stable_operand(mut g, right)?
+    if b.addr >= IMM && b.addr - IMM < 256 { b.width = 1 }
+    let width = std.num.max(a.width, b.width)
+    divide_high(mut g, byte_at(a, width - 1), b)?
+    if width == 1 {
+        assign(mut g, dst, Value { addr: if remainder { BREG } else { ACC } })?
+        return
+    }
+    // The top quotient byte is final. Only the lower bytes shift, feeding
+    // dividend bits into the remainder and accepting quotient bits in turn.
+    let q = allocate(mut g, if remainder { width - 1 } else { width })?
+    let low = Value { addr: q.addr, width: width - 1 }
+    if !remainder { store(mut g, q.addr + low.width)? }
+    assign(mut g, low, a)?
+    let count = allocate(mut g, 1)?
+    assign(mut g, count, immediate(8 * low.width, 1))?
+    let r = Value { addr: ACC }
+    if b.width == 1 { load(mut g, BREG)? }
+    else {
+        r = allocate(mut g, width)?
+        assign(mut g, r, Value { addr: BREG })?
+    }
+    let again = fresh(mut g)
+    let smaller = fresh(mut g)
+    mark(mut g, again)
+    if b.width == 1 { divide_byte_bit(mut g, low, b, smaller)? }
+    else {
+        shift_once(mut g, low, true)?
+        divide_wide_bit(mut g, r, b, smaller)?
+    }
+    if !remainder { inc_dec(mut g, Value { addr: q.addr }, true)? }
+    mark(mut g, smaller)
+    branch(mut g, [0xd5, count.addr], again)
+    if remainder { assign(mut g, dst, r)? } else { assign(mut g, dst, q)? }
+}
+
+priv fn shift(mut g: Generator, dst: Value, left: Value, amount: Value, up: bool) fails { Fault } {
+    let bits = dst.width * 8
+    if amount.addr >= IMM {
+        let n = amount.addr - IMM
+        if !g.wrap && n >= bits { fail problem(g, "shift exceeds operand width") }
+        n %= bits
+        if dst.width == 1 && n == 4 {
+            load(mut g, byte_at(left, 0))?
+            emit(mut g, [0xc4])
+            emit(mut g, [0x54, if up { 0xf0 } else { 0x0f }])
+            store(mut g, dst.addr)?
+            return
+        }
+        // Fold whole-byte moves, taking a copy when input and output alias.
+        if n >= 8 {
+            let saved = copy_value(mut g, left)?
+            let bytes = n / 8
+            for i in 0..dst.width {
+                let src = if up {
+                    if i < bytes { IMM } else { byte_at(saved, i - bytes) }
+                } else { byte_at(saved, i + bytes) }
+                move_byte(mut g, dst.addr + i, src)?
+            }
+        } else { assign(mut g, dst, left)? }
+        for _ in 0..n % 8 { shift_once(mut g, dst, up)? }
+        return
+    }
+    let count = copy_value(mut g, amount)?
+    assign(mut g, dst, left)?
+    let done = fresh(mut g)
+    let next = fresh(mut g)
+    if g.wrap {
+        emit(mut g, [0x53, count.addr, bits - 1])
+    } else {
+        for i in 1..count.width {
+            load(mut g, count.addr + i)?
+            trap_if(mut g, [0x70])
+        }
+        load(mut g, count.addr)?
+        emit(mut g, [0xc3])
+        alu(mut g, 0x94, IMM + bits)?
+        trap_if(mut g, [0x50])
+    }
+    load(mut g, count.addr)?
+    branch(mut g, [0x60], done)
+    mark(mut g, next)
+    shift_once(mut g, dst, up)?
+    branch(mut g, [0xd5, count.addr], next)
+    mark(mut g, done)
+}
+priv fn arithmetic(mut g: Generator, dst: Value, op: std.meta.BinOp, a: Value, b: Value) fails { Fault } {
+    if op is .Mul { multiply(mut g, dst, a, b)?; return }
+    if op is .Div | .Rem { divide(mut g, dst, a, b, op is .Rem)?; return }
+    if op is .Shl | .Shr { shift(mut g, dst, a, b, op is .Shl)?; return }
+    if g.wrap && dst.addr == a.addr && b.addr == IMM + 1 && (op is .Add | .Sub) &&
+        (dst.width == 1 || (dst.addr == DPL && op is .Add)) {
+        inc_dec(mut g, dst, op is .Add)?
+        return
+    }
+    let code: u64 = match op {
+        .Add => 0x24
+        .Sub => 0x94
+        .BitAnd => 0x54
+        .BitOr => 0x44
+        .BitXor => 0x64
+        _ => fail problem(g, "unsupported operator")
+    }
+    if dst.width == 1 && dst.addr < 256 && dst.addr != ACC && dst.addr == a.addr && (op is .BitAnd | .BitOr | .BitXor) {
+        if b.addr >= IMM { emit(mut g, [code - 1, dst.addr, b.addr - IMM]); return }
+        if b.addr == ACC { emit(mut g, [code - 2, dst.addr]); return }
+    }
+    let right = b
+    if right.addr == ACC && a.addr != ACC { right = copy_value(mut g, b)? }
+    if op is .Sub { emit(mut g, [0xc3]) }
+    for i in 0..dst.width {
+        load(mut g, byte_at(a, i))?
+        let opcode = if i != 0 && op is .Add { 0x34 } else { code }
+        alu(mut g, opcode, byte_at(right, i))?
+        if i + 1 == dst.width && !g.wrap && (op is .Add | .Sub) { trap_if(mut g, [0x40]) }
+        store(mut g, dst.addr + i)?
+    }
+}
+
+/// A complete byte-indexed word table needs one bit of page selection.
+/// RLC, unlike ADD A,ACC, leaves AC and OV untouched. The lower-page JNC
+/// also retains the index carry for explicit register code. Reuse the
+/// declared register instead of touching B or a temporary in direct RAM.
+priv fn paged_word(mut g: Generator, dst: Value, name: str, index: Value, cursor: u64) fails { Fault } {
+    if dst.addr == cursor || dst.addr + 1 == cursor || dst.addr == DPL {
+        fail problem(g, "table destination aliases the cursor or data pointer")
+    }
+    let upper = fresh(mut g)
+    let read = fresh(mut g)
+    load(mut g, index.addr)?
+    emit(mut g, [0xc3])
+    emit(mut g, [0x33])
+    branch(mut g, [0x40], upper)
+    transfer(mut g, .Address, name)
+    branch(mut g, [0x50], read)
+    mark(mut g, upper)
+    g.parts.push(Part { kind: .Address, line: g.line, target: name.clone(), offset: 256 })
+    mark(mut g, read)
+    store(mut g, cursor)?
+    emit(mut g, [0x93])
+    let first: u64 = if g.layout.big_endian { 1 } else { 0 }
+    store(mut g, dst.addr + first)?
+    load(mut g, cursor)?
+    emit(mut g, [0x04])
+    emit(mut g, [0x93])
+    store(mut g, dst.addr + 1 - first)?
+}
+
+priv fn lookup(tree: blood.Surface, mut g: Generator, dst: Value, base: blood.SurfaceExprId, index: blood.SurfaceExprId) fails { Fault } {
+    let name = source_path(tree, base)?
+    let desc = g.arrays.get(name) ?? fail problem(g, "indexing requires a named ROM array")
+    let count = desc.addr
+    let width = desc.width
+    let sub = index
+    if tree.exprs[index.index()].kind is .DotCall { recv, member, .. } && member == "to_u64" { sub = recv }
+    let idx = value(tree, mut g, sub)?
+    if idx.width > 2 { fail problem(g, "table index must be a byte or word widened to u64") }
+    if width == 2 && count == 256 && idx.width == 1 && g.layout.table_cursor is .Some(cursor) {
+        paged_word(mut g, dst, name, idx, cursor)?
+        return
+    }
+    if idx.addr >= IMM && idx.addr - IMM >= count { fail problem(g, "index out of bounds for $name") }
+    // Check and index with the same sample. A peripheral or interrupt can
+    // change the source, and MOV DPTR overwrites both pointer bytes.
+    let checked = idx.addr < IMM && (idx.width > 1 || count < 256)
+    let save = checked || idx.addr == ACC || idx.addr == DPL || idx.addr == DPL + 1
+    let saved = if save { stable_operand(mut g, idx)? } else { idx }
+    if checked {
+        emit(mut g, [0xc3])
+        for i in 0..2 {
+            load(mut g, byte_at(saved, i))?
+            alu(mut g, 0x94, byte_at(immediate(count, 2), i))?
+        }
+        g.trap = true
+        branch(mut g, [0x50], ".trap")
+    }
+    transfer(mut g, .Address, name)
+    if saved.width == 1 {
+        load(mut g, saved.addr)?
+        if width == 2 {
+            alu(mut g, 0x24, ACC)?
+            if count > 128 { emit(mut g, [0x50, 2]); emit(mut g, [0x05, DPL + 1]) }
+            store(mut g, BREG)?
+        }
+    } else {
+        let offset = allocate(mut g, 2)?
+        assign(mut g, offset, saved)?
+        if width == 2 { shift_once(mut g, offset, true)? }
+        for i in 0..2 {
+            load(mut g, offset.addr + i)?
+            alu(mut g, if i == 0 { 0x24 } else { 0x34 }, DPL + i)?
+            store(mut g, DPL + i)?
+        }
+        load(mut g, IMM)?
+    }
+    let result = if dst.addr == DPL { allocate(mut g, width)? } else { dst }
+    emit(mut g, [0x93])
+    let low: u64 = if width == 2 && g.layout.big_endian { 1 } else { 0 }
+    store(mut g, result.addr + low)?
+    if width == 2 {
+        if saved.width == 1 { load(mut g, BREG)?; emit(mut g, [0x04]) }
+        else { emit(mut g, [0xa3]); load(mut g, IMM)? }
+        emit(mut g, [0x93])
+        store(mut g, result.addr + 1 - low)?
+    }
+    if dst.addr == DPL { assign(mut g, dst, result)? }
+}
