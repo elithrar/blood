@@ -777,7 +777,10 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) -> 
                     }
                     let trimmed_target = target.trim()
                     let parsed_target: Option<blood.drive_core.Target> = if trimmed_target != "" {
-                        (try blood.drive_core.Target.parse(trimmed_target)).ok()
+                        match (try blood.drive_core.BuildTarget.parse(trimmed_target)) {
+                            .Ok(bt) => bt.llvm()
+                            .Err(_) => .None
+                        }
                     } else {
                         .None
                     }
