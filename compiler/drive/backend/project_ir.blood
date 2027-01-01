@@ -210,18 +210,19 @@ priv fn proj_unary_op(op: compiler.BirUnaryOp) -> backend_sdk.IrUnaryOp {
     }
 }
 
-priv fn proj_cast_kind(k: compiler.BirCastKind) -> backend_sdk.IrCastKind {
+priv fn proj_cast_kind(k: compiler.BirCastKind) -> Option<backend_sdk.IrCastKind> {
     match k {
-        compiler.BirCastKind.IntExtendSigned => backend_sdk.IrCastKind.SExt
-        compiler.BirCastKind.IntExtendUnsigned => backend_sdk.IrCastKind.ZExt
-        compiler.BirCastKind.IntTrunc => backend_sdk.IrCastKind.Trunc
-        compiler.BirCastKind.IntToFloatSigned => backend_sdk.IrCastKind.IntToFloatS
-        compiler.BirCastKind.IntToFloatUnsigned => backend_sdk.IrCastKind.IntToFloatU
-        compiler.BirCastKind.FloatToIntSatSigned => backend_sdk.IrCastKind.FloatToIntS
-        compiler.BirCastKind.FloatToIntSatUnsigned => backend_sdk.IrCastKind.FloatToIntU
-        compiler.BirCastKind.FloatExtend => backend_sdk.IrCastKind.FloatExt
-        compiler.BirCastKind.FloatTrunc => backend_sdk.IrCastKind.FloatTrunc
-        compiler.BirCastKind.Bitcast => backend_sdk.IrCastKind.Bitcast
+        compiler.BirCastKind.IntExtendSigned => .Some(backend_sdk.IrCastKind.SExt)
+        compiler.BirCastKind.IntExtendUnsigned => .Some(backend_sdk.IrCastKind.ZExt)
+        compiler.BirCastKind.IntTrunc => .Some(backend_sdk.IrCastKind.Trunc)
+        compiler.BirCastKind.IntToFloatSigned => .Some(backend_sdk.IrCastKind.IntToFloatS)
+        compiler.BirCastKind.IntToFloatUnsigned => .Some(backend_sdk.IrCastKind.IntToFloatU)
+        compiler.BirCastKind.FloatToIntSatSigned => .Some(backend_sdk.IrCastKind.FloatToIntS)
+        compiler.BirCastKind.FloatToIntSatUnsigned => .Some(backend_sdk.IrCastKind.FloatToIntU)
+        compiler.BirCastKind.FloatExtend => .Some(backend_sdk.IrCastKind.FloatExt)
+        compiler.BirCastKind.FloatTrunc => .Some(backend_sdk.IrCastKind.FloatTrunc)
+        compiler.BirCastKind.RangeChecked => .None
+        compiler.BirCastKind.Bitcast | compiler.BirCastKind.RangeProved => .Some(backend_sdk.IrCastKind.Bitcast)
     }
 }
 
@@ -660,11 +661,15 @@ priv fn proj_inst(
             }
         }
         compiler.BirOp.Cast { dst, src_ty, dst_ty, kind, src } => {
+            // IR v1 has no bounds on scalar types. Never erase a runtime check.
+            let Option.Some(projected) = proj_cast_kind(kind) else {
+                return .Some(backend_sdk.IrInst.Unsupported { dst: .Some(dst), op_name: "Cast(RangeChecked)" })
+            }
             .Some(backend_sdk.IrInst.Cast {
                 dst,
                 src_ty: type_off + src_ty,
                 dst_ty: type_off + dst_ty,
-                kind: proj_cast_kind(kind),
+                kind: projected,
                 src,
             })
         }

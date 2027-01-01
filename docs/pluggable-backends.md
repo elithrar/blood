@@ -52,6 +52,8 @@ For a standalone compiler build, set `BLOOD_BACKEND_SDK` to the absolute path of
 4. **Frontend check, 16/32/64-bit layout, & full BIR projection:** Blood's full parser, resolver, type/ownership/effect checker, and monomorphizer run normally — using `PtrWidth.B16` when `desc.ptr_bits <= 16` so `size_of`/`align_of` and `@repr(C)` layouts match 16-bit targets. Concrete `@backend(...)` functions in the entry namespace (e.g. hardware ISRs or secondary eBPF ELF sections) are preserved as link roots alongside `entry`. When `wants_ir` is true, `blood` projects checked BIR (structs, tuples, arrays, enums, places/projections, `mut` params, `AddrOf`, `CheckBounds`, constants, folded `TypeSize`, transitive called pure `std` helpers, and pass-through `@backend(...)` attributes) into canonical, versioned `backend_sdk.IrProgram` (`IR_SCHEMA_VERSION = 1`).
 5. **Emit, authenticated build receipts, & daemon:** Pure backends key authenticated build receipts under `<db>/backends/receipts/<blake3>` so warm and `--frozen` builds replay byte-identical primary and sidecar artifacts without spawning the backend subprocess, preserving output mtimes. External builds also run natively through `BLOOD_DAEMON=1`.
 
+IR v1 represents a proved range conversion as a bitcast of the same underlying unsigned scalar. It reports a runtime-checked range conversion as `IrInst.Unsupported` (`Cast(RangeChecked)`). Backends must reject unsupported instructions to avoid dropping required checks.
+
 ## Pass-through `@backend(...)` attributes
 
 Attach target-specific metadata to `fn`, `const`, `struct`, or `enum` items using repeatable `@backend(...)` attributes with literal key/value pairs, bare flags, or a leading literal:

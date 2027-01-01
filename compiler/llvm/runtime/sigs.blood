@@ -158,7 +158,7 @@ priv fn base_c_decl_extern_weak(sym: str, ptr: PtrWidth, suffix: str) -> str {
     }
     match ptr {
         PtrWidth.B64 => c_sig_format("declare extern_weak ", C_RT_SIGS[i], suffix)
-        PtrWidth.B32 => c_sig_format("declare extern_weak ", C_RT_SIGS_32[i], suffix)
+        PtrWidth.B32 | PtrWidth.B16 => c_sig_format("declare extern_weak ", C_RT_SIGS_32[i], suffix)
     }
 }
 

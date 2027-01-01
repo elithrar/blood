@@ -384,3 +384,8 @@ test "backend_tree_digest_hex invalidates when transitive local Path dep or FFI 
         assert h_ffi1 != h_ffi2
     }
 }
+
+test "external IR v1 preserves proved casts and refuses to erase range checks" {
+    assert proj_cast_kind(.RangeChecked) is .None
+    assert proj_cast_kind(.RangeProved) is .Some(.Bitcast)
+}

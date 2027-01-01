@@ -243,7 +243,7 @@ priv fn backend_collect_local_deps(
                     if ws_members is Option.None {
                         let loaded = (try blood.drive_core.manifest_workspace_members(mut disk, clean_root)).ok()
                         ws_members = match loaded {
-                            Option.Some((_, members, _)) => Option.Some(members)
+                            Option.Some((_, members, _, _)) => Option.Some(members)
                             Option.None => Option.Some([])
                         }
                     }
@@ -445,7 +445,7 @@ priv fn resolve_backend_source_dir(
             .Ok(norm)
         }
         blood.drive_core.DepSource.Workspace => {
-            let (_, members, _) = try { blood.drive_core.manifest_workspace_members(mut disk, clean_root)? } catch {
+            let (_, members, _, _) = try { blood.drive_core.manifest_workspace_members(mut disk, clean_root)? } catch {
                 err => return .Err("external backend '$name' uses .Workspace source, but workspace discovery at '$clean_root' failed: ${pkg_workspace_fault(err).why}")
             }
             for m in members {
