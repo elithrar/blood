@@ -123,7 +123,7 @@ test "verify_backend_manifest accepts default Stdio-only User backend and refuse
         name: "b",
         entry: "b.main",
         caps: Option.Some([blood.drive_core.Cap.Stdio]),
-        grants: [blood.drive_core.Grant { via: ["a", "b"], caps: [blood.drive_core.Cap.Process] }],
+        grants: [blood.drive_core.Grant { via: ["a", "b"], source: .Blood, caps: [blood.drive_core.Cap.Process] }],
     }
     match verify_backend_manifest("/tmp/b", grant_mf, spec) {
         .Err(msg) => assert msg.contains("transitive capabilities") && msg.contains(".Process")
@@ -133,7 +133,7 @@ test "verify_backend_manifest accepts default Stdio-only User backend and refuse
         name: "b",
         entry: "b.main",
         caps: Option.Some([blood.drive_core.Cap.Stdio]),
-        grants: [blood.drive_core.Grant { via: ["a", "b"], allow_ffi: true }],
+        grants: [blood.drive_core.Grant { via: ["a", "b"], source: .Blood, allow_ffi: true }],
     }
     match verify_backend_manifest("/tmp/b", grant_ffi_mf, spec) {
         .Err(msg) => assert msg.contains("transitive native FFI")
