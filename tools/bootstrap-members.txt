@@ -9,6 +9,7 @@ compiler/ir
 compiler/store_v2
 compiler/syntax
 pkg/abi
+pkg/backend_sdk
 pkg/binfmt
 pkg/core
 pkg/diff

@@ -118,7 +118,7 @@ Do not hand-roll, even small helpers: add matches with `blood pkg add <name>` to
 - **In `std`:** `std.Redacted`, `std.SecureMap`, `std.sync.SingleFlight`, `std.tasks`, `std.{tasks,sim}.SimClock`, `std.sys.Clock.{Test,Fixed}`
 - Data: kv redis parquet arrow gguf git bitmap graph sketch trie | Formats: bibtex csv toml yaml xml md pdf svg mermaid binfmt proto cbor msgpack semver html epub jsonschema | Archives: brotli lz4 xz zip tar snappy
 - Net: tls grpc quic jsonrpc jwt mcp s3 | Text: regex diff fuzzy syntax grammar tree_sitter ansi text.font humanize | UI/media: ui tui terminal vt pty image audio flac ffv1 color gpu shader materials motion noise
-- Math/crypto/time: math blas uint kmeans bls crypto kzg merkle secp256k1 time timeline decimal rational | OS/tools: blood_core abi objc jni walk watch verify lua
+- Math/crypto/time: math blas uint kmeans bls crypto kzg merkle secp256k1 time timeline decimal rational | OS/tools: blood_core abi backend_sdk objc jni walk watch verify lua
 
 ## Crypto and TLS
 
@@ -162,7 +162,7 @@ No stutter (`csv.parse`), `Owner.Companion`, `Error`/`Options`/`Config`, `as_`/`
 | Check, lint, migrate | `check [PATH\|SYM...]` / `lint [--fix [--dry-run]] [--dead [--entry NAME]...] [NAME\|FILE...]` / `rewrite (--to VER [--from VER]\|--pass NAME\|RULES.blood) [--apply]` |
 | Signatures, structure | `map [PATH\|GLOB...] [--sig] [--docs] [--all] [--deps] [--outline] [--kind fn\|type\|trait\|impl\|test]` |
 | Tests | `test [TARGET...] [-k TEXT] [--all-reaching] [--list] [--dev \| --release] [--guard[=underflow]] [--seed N \| --seeds N\|START:COUNT \| --fuzz N\|Ns \| --replay TOKEN] [--trials N] [--shrink-probes N] [--engine vm\|native] [--trace] [--timeout SEC\|TEST=SEC]... [--show-output] [--update] [--slowest N]` |
-| Build, measure | `build [ENTRY] [-o OUT] [--dev] [--emit exe\|dylib\|cdylib\|staticlib\|ir] [--target TRIPLE]` / `build --std-store DIR` / `run [--dev \| --release] [--symbols] [--target TRIPLE] [ENTRY \| FILE.blood] [-- ARGS...]` / `bench [-k SUBSTR] [--compare REF]` / `profile ENTRY [--alloc] [--heap-live] [--compare TAG\|PATH]` |
+| Build, measure | `build [ENTRY] [-o OUT] [--dev] [--emit exe\|dylib\|cdylib\|staticlib\|ir] [--target TRIPLE] [--backend SPEC]` / `build --std-store DIR` / `run [--dev \| --release] [--symbols] [--target TRIPLE] [ENTRY \| FILE.blood] [-- ARGS...]` / `bench [-k SUBSTR] [--compare REF]` / `profile ENTRY [--alloc] [--heap-live] [--compare TAG\|PATH]` |
 | Packages, cache, toolchains | `pkg add\|remove\|update\|lock\|fetch\|why\|info\|search` / `cache prune [--max-gb N] [--dry-run]` / `toolchain install <ver>\|list\|default <ver>\|use <ver>` / `update [--check] [--offline]` / `lsp` |
 
 Global flags: `--db`, `--store-branch` (not `test`), `--json`, `--color`, `--no-color`, `--format=tty|compact|json`, `--frozen` (locked/offline), `--read-only-store`, `--self-profile[-json]`, `--self-profile-trace`, `--all-errors`.

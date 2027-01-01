@@ -203,6 +203,7 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | Package | Purpose | Authority |
 |---|---|---|
 | `abi` | C, Metal, WGSL and HLSL headers from Blood structs | pure |
+| `backend_sdk` | wire protocol and IR types for pluggable external compiler backends | pure |
 | `binfmt` | ELF, Mach-O, PE, archives and DWARF line tables | pure |
 | `blood_core` | shared types for assets, snapshots and caches | pure |
 | `git` (early) | reads a local Git repository: index, objects, refs, history, diffs and status | `Env`, `Fs` |

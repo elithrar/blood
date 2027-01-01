@@ -1441,7 +1441,7 @@ priv fn cli_build_explicit_out(out: str, kind: blood.drive_core.LinkKind, target
 /// untouched.
 priv fn cli_resolve_build_cmd(mut disk: blood.drive_core.Disk, cmd: Command, launch_dir: str, root: str = "", verb: str = "build") -> Result<Command, str> needs { std.os.Libc } {
     let owned = cmd.clone()
-    let Command.Build { entry, out, target, dev, symbols, trap, no_fallback, kind, state_type, emit_header, emit_ir, rt_prefix, sanitizer, lto, pgo, opt, wasm_stack_size, frame_pointer, tune_cpu, target_features } = owned else {
+    let Command.Build { entry, out, target, backend, dev, symbols, trap, no_fallback, kind, state_type, emit_header, emit_ir, rt_prefix, sanitizer, lto, pgo, opt, wasm_stack_size, frame_pointer, tune_cpu, target_features } = owned else {
         return Result<Command, str>.Ok { value: cmd.clone() }
     }
     if emit_ir && out.trim() == "" {
@@ -1486,10 +1486,15 @@ priv fn cli_resolve_build_cmd(mut disk: blood.drive_core.Disk, cmd: Command, lau
             }
         }
     }
+    let is_ext_target = backend is Option.Some(_) ||
+        (target.trim() != "" && (try blood.drive_core.Target.parse(target)).ok() is Option.None)
     let resolved_out: str = if emit_ir {
         out
     } else if out.trim() != "" {
-        cli_build_explicit_out(out, kind, target)
+        if is_ext_target { out } else { cli_build_explicit_out(out, kind, target) }
+    } else if is_ext_target {
+        // Pluggable external backends supply `default_ext` during the Describe handshake.
+        ""
     } else {
         let single_seg = !resolved_entry.contains("/") && !resolved_entry.contains("\\") && !blood.drive_core.path_is_drive_prefix(resolved_entry)
         let base_dir = if root != "" { root } else { launch_dir }
@@ -1508,6 +1513,6 @@ priv fn cli_resolve_build_cmd(mut disk: blood.drive_core.Disk, cmd: Command, lau
         }
     }
     Result<Command, str>.Ok {
-        value: Command.Build { entry: resolved_entry, out: resolved_out, target, dev, symbols, trap, no_fallback, kind, state_type, emit_header, emit_ir, rt_prefix, sanitizer, lto, pgo, opt, wasm_stack_size, frame_pointer, tune_cpu, target_features }
+        value: Command.Build { entry: resolved_entry, out: resolved_out, target, backend, dev, symbols, trap, no_fallback, kind, state_type, emit_header, emit_ir, rt_prefix, sanitizer, lto, pgo, opt, wasm_stack_size, frame_pointer, tune_cpu, target_features }
     }
 }

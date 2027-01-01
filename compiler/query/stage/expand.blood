@@ -756,7 +756,7 @@ priv fn derive_impl<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core
         return expand_refuse(stub.name.label, "the derive claim does not name a trait")
     }
     let host = host_got ?? fail blood_core.ReadFault.Inconsistent
-    let world = eval_world(host.triple)
+    let world = eval_world_for(host.triple, host.ptr_width)
     let target_h = sig_identity(target_id)
     let stub_h = sig_identity(id)
     let label = label_got ?? fail blood_core.ReadFault.Inconsistent
@@ -1353,7 +1353,7 @@ pub fn stage_deriver<R: blood_core.Reads + FrontReads>(mut ctx: R, product: bloo
         .Executable => {
             let host = host_triple(mut ctx)?
             let runtime = runtime_target(mut ctx)?
-            let target = CloseTarget { triple: move host.triple, runtime }
+            let target = CloseTarget { triple: move host.triple, runtime, ptr_width: .Some(host.ptr_width) }
             let name = display_name(own.name)
             match deriver_build_executable(mut ctx, id, own.name.pkg, move name, target)? {
                 .Ok(pair) => pair

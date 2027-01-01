@@ -60,10 +60,13 @@ priv fn nopad_pick_hole<R: blood_core.Reads>(
 ) -> Option<compiler.NopadHole> fails { blood_core.ReadFault } {
     let memo_wide = compiler.abi_memo_at(module, .B64)
     let memo_narrow = compiler.abi_memo_at(module, .B32)
+    let memo_tiny = compiler.abi_memo_at(module, .B16)
     let hole_wide = compiler.nopad_hole(module, mut memo_wide, def, scope)
     let hole_narrow = compiler.nopad_hole(module, mut memo_narrow, def, scope)
-    if hole_wide == hole_narrow { return hole_wide }
+    let hole_tiny = compiler.nopad_hole(module, mut memo_tiny, def, scope)
+    if hole_wide == hole_narrow && hole_wide == hole_tiny { return hole_wide }
     match pinned_target_ptr_width(mut ctx)? {
+        .Some(.B16) => hole_tiny
         .Some(.B32) => hole_narrow
         .Some(.B64) => hole_wide
         .None => .None

@@ -1298,6 +1298,7 @@ priv struct Qv2ArtifactsEnv {
     digests: view Vec<blood_core.ContentDigest>
     priv output_mode: blood.drive_core.LinkOutputMode = .Default
     priv script_source: view Option<ScriptSourceOverride>
+    ext_backend: view Option<ResolvedExternalBackend>
     priv trap_sites_pin: Option<(str, blood_core.ContentDigest)> = .None
     priv close_mode: Qv2CloseMode = .Default
 }
@@ -1552,13 +1553,13 @@ fn qv2_artifacts(
     mut product: BuildProduct,
     move prefetched: Map<blood_core.Product, blood.query.LinkInputs>,
     move prefetched_sources: Option<blood.emit.EmitSources> = .None,
-) -> Artifacts needs { std.os.Libc, std.sys.Fs } fails { HostRefusal } {
+) -> Artifacts needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { HostRefusal } {
     blood.drive_core.advance_span(mut prof, mut phase, .ArtifactPrep)
     let triple = qv2_target_triple(env.cmd)
     let cold_oracle = env.cache is ArtifactsCache.Scratch
     // Skip direct dev-image assembly under scratch isolation: its emitted executable embeds paths
     // into the provider directory, which cannot outlive the disposable scratch dir.
-    let native = !cold_oracle && !(env.cmd is .Build { trap: .Brief | .Abort, .. }) && qv2_native(env.cmd, triple)
+    let native = env.ext_backend is .None && !cold_oracle && !(env.cmd is .Build { trap: .Brief | .Abort, .. }) && qv2_native(env.cmd, triple)
     let no_fallback = env.cmd is .Build { no_fallback: true, .. }
     if no_fallback && !native {
         fail HostRefusal { text: "native dev backend refused for this build (--no-fallback): target $triple, selected build flags, cold-oracle mode, or BLOOD_DEV_BACKEND require the LLVM backend" }
@@ -1578,9 +1579,59 @@ fn qv2_artifacts(
             }
         }
         if prefetched.len() == 0 { prefetched = Map.new() }
-        let .Build { out, dev, emit_ir, emit_header, rt_prefix, trap, .. } = env.cmd else { fail HostRefusal { text: "expected a build request" } }
+        let .Build { entry, opt, out, dev, emit_ir, emit_header, rt_prefix, trap, .. } = env.cmd else { fail HostRefusal { text: "expected a build request" } }
         product.warnings = []
         if native_simulation_warning(link, env.request) is .Some(warning) { product.warnings.push(warning) }
+        // Pluggable external backend: close into BIR, project clean `backend_sdk.IrProgram`
+        // (and optional checked source units), and hand off over `"BLBK"` IPC.
+        if env.ext_backend is Option.Some(ext) {
+            prefetched = Map.new()
+            let prog_opt: Option<backend_sdk.IrProgram> = if ext.desc.wants_ir {
+                blood.drive_core.advance_span(mut prof, mut phase, .Close)
+                let closed_prog = try { cs.closed_with_link(root.product, link)? } catch {
+                    why => fail HostRefusal { text: "${root.name}: ${qv2_query_fault_text(why)}" }
+                }
+                let eff_ptr = external_backend_ptr_width(ext.desc) ?? (match compiler.target_from_triple(triple) {
+                    .Some(lt) => compiler.target_ptr_width(lt)
+                    .None => compiler.PtrWidth.B32
+                })
+                let proj_ctx = collect_ir_projection_context(mut cs, closed_prog, eff_ptr)
+                match project_closed_bundle_to_ir(closed_prog, proj_ctx) {
+                    .Ok(ir) => Option.Some(ir)
+                    .Err(why) => fail HostRefusal { text: why }
+                }
+            } else {
+                Option.None
+            }
+            let src_units: Vec<backend_sdk.SourceUnit> = []
+            if ext.desc.wants_sources {
+                for mf in env.program.files {
+                    if mf.is_test { continue }
+                    if mf.path.starts_with("std/") || mf.path.starts_with("compiler/") || mf.path.starts_with("pkg/") || mf.path.starts_with(".blood/") {
+                        continue
+                    }
+                    let full = if env.checkout == "" || env.checkout == "." { mf.path.clone() } else { "${env.checkout}/${mf.path}" }
+                    if (try std.sys.Fs.read_text(full)).ok() is Option.Some(text) {
+                        src_units.push(backend_sdk.SourceUnit { name: mf.path.clone(), source: text })
+                    }
+                }
+            }
+            blood.drive_core.advance_span(mut prof, mut phase, .Emit)
+            let cold_or_verify = blood.emit.emit_receipt_oracle(env.request.mode is blood.query.CacheMode.Cold)
+            let receipt_mode = if !ext.cacheable || cold_or_verify {
+                ExternalReceiptMode.Off
+            } else if (env.cache is ArtifactsCache.Scratch) || env.inv.read_only_store || env.inv.frozen {
+                ExternalReceiptMode.ReadOnly
+            } else {
+                ExternalReceiptMode.ReadWrite
+            }
+            let (built_text, receipt_hit) = external_backend_emit(ext, move prog_opt, move src_units, entry, out, opt, env.inv.db, receipt_mode, env.inv.format, mut product.warnings)?
+            if receipt_hit {
+                blood.drive_core.RunProfile.add_emit(mut prof, blood.drive_core.EmitProfile { artifact_hit: true })
+                blood.drive_core.RunProfile.add_receipt_stats(mut prof, 1, 0, 0)
+            }
+            return .Built { text: built_text }
+        }
         // Bankless IR export writes every shard and its bootstrap files without compiling objects.
         if emit_ir {
             prefetched = Map.new()

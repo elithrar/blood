@@ -7,6 +7,7 @@ docs/compiler-workflow.md	8100
 docs/features/ownership-spec.md	8000
 docs/guide/README.md	2900
 docs/invariants.md	8192
+docs/pluggable-backends.md	7000
 docs/releasing.md	8500
 docs/style.md	34000
 docs/targets.md	4500

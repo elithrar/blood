@@ -7,6 +7,7 @@ Package {
     trust: .Compiler
     caps: [.Net]
     deps: [
+        Dep { name: "backend_sdk", caps: [] },
         Dep { name: "verify" },
         Dep { name: "abi", caps: [] },
         Dep { name: "diff", caps: [] },

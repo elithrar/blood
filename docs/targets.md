@@ -45,3 +45,5 @@ Targets come from `TARGET_PROFILES` in
 - `dylib` (`--emit dylib`) is a hot-reload image paired with a native `--export-rt` host built by the same Blood version.
 - WebAssembly links (`exe`, `cdylib`; not `ir`) need `wasm32` Clang and `wasm-ld` (macOS: `brew install llvm lld`; Windows: `winget install LLVM.LLVM` or `scoop install llvm`), or set `BLOOD_CC`/`BLOOD_WASM_LD`.
 - See [`guide/ffi.md`](guide/ffi.md) (C, Apple SDK, WebAssembly) and [`windows-bootstrap.md`](windows-bootstrap.md) (Windows).
+
+See [pluggable backends](pluggable-backends.md) for external targets.

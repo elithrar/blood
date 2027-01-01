@@ -136,10 +136,15 @@ priv fn write_meta_intrinsic(ctx: IntrinsicCtx, row: blood.intrinsics.IntrinsicI
             let ty = ctx.env.types[index]
             let l64 = write_layout(ctx.env.module, mut memo.m64, .B64, ty)?
             let l32 = write_layout(ctx.env.module, mut memo.m32, .B32, ty)?
+            let l16 = write_layout_opt(ctx.env.module, mut memo.m16, .B16, ty)
             let is_size = row is .SizeOf
             let v64 = if is_size { l64.size } else { l64.align }
             let v32 = if is_size { l32.size } else { l32.align }
-            if v64 == v32 && !write_has_layout_fault(ctx.env.module, mut memo, ty, .NopadOnly) {
+            let b16_same = match l16 {
+                .Some(tl16) => (if is_size { tl16.size } else { tl16.align }) == v64
+                .None => false
+            }
+            if v64 == v32 && b16_same && !write_has_layout_fault(ctx.env.module, mut memo, ty, .NopadOnly) {
                 .Const { dst, value: .Scalar { scalar: .U64, bits: v64 } }
             } else {
                 .TypeSize { dst, ty, query: if is_size { .Size } else { .Align } }
@@ -150,8 +155,9 @@ priv fn write_meta_intrinsic(ctx: IntrinsicCtx, row: blood.intrinsics.IntrinsicI
             let field = write_offset_of_field(ctx)?
             let o64 = write_field_offset(ctx.env.module, mut memo.m64, .B64, ty, field)
             let o32 = write_field_offset(ctx.env.module, mut memo.m32, .B32, ty, field)
+            let o16 = write_field_offset(ctx.env.module, mut memo.m16, .B16, ty, field)
             if o64 is .None && o32 is .None { fail .Shape }
-            if o64 is .Some(a) && o32 is .Some(b) && a == b && !write_has_layout_fault(ctx.env.module, mut memo, ty, .NopadOnly) {
+            if o64 is .Some(a) && o32 is .Some(b) && o16 is .Some(c) && a == b && a == c && !write_has_layout_fault(ctx.env.module, mut memo, ty, .NopadOnly) {
                 .Const { dst, value: .Scalar { scalar: .U64, bits: a } }
             } else {
                 .TypeSize { dst, ty, query: .FieldOffset { field } }

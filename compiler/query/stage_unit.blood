@@ -507,6 +507,7 @@ fn pack_env_table<K: bind.Pack, V: bind.Pack>(m: Map<K, V>, mut out: Vec<u8>) {
 priv fn pack_release_stamp_meta(process: blood.link.ProcessUse, target: CloseTarget, counted: bool, mut out: Vec<u8>) {
     bind.Pack.pack(process, mut out.items)
     bind.Pack.pack(target.triple, mut out.items)
+    bind.Pack.pack(target.ptr_width, mut out.items)
     bind.Pack.pack(target.options, mut out.items)
     bind.Pack.pack(counted, mut out.items)
 }

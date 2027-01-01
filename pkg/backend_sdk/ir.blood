@@ -1,0 +1,373 @@
+/// Clean, versioned, self-contained checked-program IR delivered by the Blood compiler to
+/// pluggable external backends (`namespace backend_sdk`).
+///
+/// Projected from Blood's full typechecked, ownership-checked, monomorphized `ClosedBundle`
+/// without exposing unstable internal compiler representation details.
+namespace backend_sdk;
+
+/// Current checked-IR schema version inside `IrProgram`.
+pub const IR_SCHEMA_VERSION: u32 = 1u32
+
+/// Scalar numeric types supported by Blood's checked IR.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, bind.Pack, Copy)
+pub enum IrScalar {
+    U8,
+    U16,
+    U32,
+    U64,
+    I8,
+    I16,
+    I32,
+    I64,
+    F32,
+    F64,
+    F16,
+}
+
+/// One literal value inside a pass-through `@backend(...)` attribute.
+@derive(std.Eq, std.Show, bind.Pack)
+pub enum IrAttrVal {
+    Bool { value: bool },
+    Int { value: i64 },
+    Str { value: str },
+}
+
+/// One key/value entry inside a pass-through `@backend(...)` attribute (`key == ""` for a
+/// leading positional literal).
+@derive(std.Eq, std.Show, bind.Pack)
+pub struct IrAttrArg {
+    pub key: str,
+    pub value: IrAttrVal,
+}
+
+/// One pass-through `@backend(...)` annotation attached to a function, constant, struct, or enum.
+@derive(std.Eq, std.Show, bind.Pack)
+pub struct IrAttr {
+    pub args: Vec<IrAttrArg> = [],
+}
+
+/// Look up the first string value with `key` across `attrs` (`key == ""` matches positional).
+pub fn ir_attr_str(attrs: [IrAttr], key: str) -> Option<str> {
+    for a in attrs {
+        for arg in a.args {
+            if arg.key == key {
+                if arg.value is IrAttrVal.Str { value } {
+                    return Option<str>.Some(value.clone())
+                }
+            }
+        }
+    }
+    Option<str>.None
+}
+
+/// Look up the first integer value with `key` across `attrs`.
+pub fn ir_attr_int(attrs: [IrAttr], key: str) -> Option<i64> {
+    for a in attrs {
+        for arg in a.args {
+            if arg.key == key {
+                if arg.value is IrAttrVal.Int { value } {
+                    return Option<i64>.Some(value)
+                }
+            }
+        }
+    }
+    Option<i64>.None
+}
+
+/// Return `true` if any `@backend(...)` attribute sets boolean flag `key` to `true`.
+pub fn ir_attr_flag(attrs: [IrAttr], key: str) -> bool {
+    for a in attrs {
+        for arg in a.args {
+            if arg.key == key {
+                if arg.value is IrAttrVal.Bool { value: true } {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Resolved types in an `IrProgram` type table.
+@derive(std.Eq, std.Show, bind.Pack)
+pub enum IrType {
+    Unit,
+    Bool,
+    Scalar { scalar: IrScalar },
+    Ptr,
+    Struct { id: u32 },
+    Enum { id: u32 },
+    Array { elem: u32, len: u64 },
+    Tuple { elems: Vec<u32> },
+    Slice { elem: u32 },
+    Str,
+    FnPtr,
+    Opaque { desc: str },
+}
+
+/// Memory representation annotation on a struct or enum.
+@derive(std.Eq, std.Show, bind.Pack, Copy)
+pub enum IrRepr {
+    Default,
+    C { nopad: bool },
+    Transparent,
+    Tag { tag: IrScalar },
+    Union,
+}
+
+/// One field of an `IrStruct` or `IrEnumVariant` definition.
+@derive(std.Eq, std.Show, bind.Pack)
+pub struct IrStructField {
+    pub name: str,
+    pub ty: u32,
+}
+
+/// One resolved struct type definition. `id` matches `IrType.Struct.id` and `IrInst.MakeStruct.struct_id`.
+@derive(std.Eq, std.Show, bind.Pack)
+pub struct IrStruct {
+    pub id: u32,
+    pub name: str,
+    pub repr: IrRepr = IrRepr.Default,
+    pub align: u32 = 0u32,
+    pub fields: Vec<IrStructField> = [],
+    pub attrs: Vec<IrAttr> = [],
+}
+
+/// One variant of an `IrEnum` definition.
+@derive(std.Eq, std.Show, bind.Pack)
+pub struct IrEnumVariant {
+    pub name: str,
+    pub fields: Vec<IrStructField> = [],
+}
+
+/// One resolved enum type definition. `id` matches `IrType.Enum.id` and `IrInst.MakeEnum.enum_id`.
+@derive(std.Eq, std.Show, bind.Pack)
+pub struct IrEnum {
+    pub id: u32,
+    pub name: str,
+    pub repr: IrRepr = IrRepr.Default,
+    pub align: u32 = 0u32,
+    pub variants: Vec<IrEnumVariant> = [],
+    pub attrs: Vec<IrAttr> = [],
+}
+
+/// Binary integer, bitwise, rotate, and comparison operations.
+@derive(std.Eq, std.Show, bind.Pack, Copy)
+pub enum IrBinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    Rotl,
+    Rotr,
+    MulHigh,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+/// Unary operations.
+@derive(std.Eq, std.Show, bind.Pack, Copy)
+pub enum IrUnaryOp {
+    Neg,
+    Not,
+    BitNot,
+    Ctz,
+    Clz,
+    PopCount,
+    ByteSwap,
+}
+
+/// Explicit cast conversion semantics carried by `IrInst.Cast`.
+@derive(std.Eq, std.Show, bind.Pack, Copy)
+pub enum IrCastKind {
+    SExt,
+    ZExt,
+    Trunc,
+    IntToFloatS,
+    IntToFloatU,
+    FloatToIntS,
+    FloatToIntU,
+    FloatExt,
+    FloatTrunc,
+    Bitcast,
+}
+
+/// Literal constant value inside an `IrInst.Const`.
+@derive(std.Eq, std.Show, bind.Pack)
+pub enum IrLit {
+    Unit,
+    Bool { value: bool },
+    Int { scalar: IrScalar, bits: u64 },
+    Str { value: str },
+}
+
+/// One projection step inside an `IrPlace`.
+@derive(std.Eq, std.Show, bind.Pack, Copy)
+pub enum IrProj {
+    Field { field_idx: u32, field_ty: u32 },
+    Index { index_reg: u32, elem_ty: u32 },
+    Variant { variant_idx: u32, field_idx: u32, field_ty: u32 },
+    Deref { elem_ty: u32 },
+    UnionField { field_idx: u32, field_ty: u32 },
+}
+
+/// A local slot (`slot` indexes `IrFunction.locals`) plus zero or more place projections.
+@derive(std.Eq, std.Show, bind.Pack)
+pub struct IrPlace {
+    pub slot: u32,
+    pub projs: Vec<IrProj> = [],
+}
+
+/// Whether `place` accesses the root local slot directly with no field/index/variant projection.
+pub fn IrPlace.is_local(place: IrPlace) -> bool {
+    place.projs.len() == 0u64
+}
+
+/// One argument passed to `IrInst.Call`.
+@derive(std.Eq, std.Show, bind.Pack)
+pub enum IrCallArg {
+    ByValue { reg: u32 },
+    ByPlace { place: IrPlace },
+}
+
+/// One SSA/CFG instruction inside an `IrBlock`.
+///
+/// Register IDs (`dst`, `src`, `lhs`, `rhs`, `args`) index `IrFunction.reg_types`; local slot IDs
+/// (`place.slot`) index `IrFunction.locals`. Operations outside the portable IR surface are
+/// preserved explicitly as `Unsupported` so a backend can diagnose them cleanly instead of
+/// silently miscompiling.
+@derive(std.Eq, std.Show, bind.Pack)
+pub enum IrInst {
+    Const { dst: u32, lit: IrLit },
+    LoadConst { dst: u32, const_idx: u32 },
+    Copy { dst: u32, src: u32 },
+    Unary { dst: u32, ty: u32, op: IrUnaryOp, src: u32 },
+    Binary { dst: u32, ty: u32, op: IrBinOp, lhs: u32, rhs: u32 },
+    Cast { dst: u32, src_ty: u32, dst_ty: u32, kind: IrCastKind, src: u32 },
+    LoadPlace { dst: u32, place: IrPlace },
+    StorePlace { place: IrPlace, src: u32 },
+    AddrOf { dst: u32, place: IrPlace },
+    CheckBounds { place: IrPlace, index: u32 },
+    FieldGet { dst: u32, base: u32, field_idx: u32 },
+    MakeStruct { dst: u32, struct_id: u32, fields: Vec<u32> },
+    MakeTuple { dst: u32, ty: u32, elems: Vec<u32> },
+    MakeArrayRepeat { dst: u32, elem_ty: u32, len: u64, elem: u32 },
+    MakeEnum { dst: u32, enum_id: u32, variant_idx: u32, fields: Vec<u32> },
+    EnumTag { dst: u32, enum_id: u32, src: u32 },
+    EnumField { dst: u32, enum_id: u32, variant_idx: u32, field_idx: u32, src: u32 },
+    Call { dst: u32, callee: str, args: Vec<IrCallArg> },
+    Unsupported { dst: Option<u32>, op_name: str },
+}
+
+/// One case arm of an `IrTerm.Switch`.
+@derive(std.Eq, std.Show, bind.Pack, Copy)
+pub struct IrSwitchCase {
+    pub value: u64,
+    pub target: u32,
+}
+
+/// Control-flow terminator closing an `IrBlock`.
+@derive(std.Eq, std.Show, bind.Pack)
+pub enum IrTerm {
+    Jump { target: u32 },
+    Branch { cond: u32, then_bb: u32, else_bb: u32 },
+    Switch { discr: u32, cases: Vec<IrSwitchCase>, default_bb: u32 },
+    Return { value: u32 },
+    Trap { reason: str },
+}
+
+/// One basic block in an `IrFunction`.
+@derive(std.Eq, std.Show, bind.Pack)
+pub struct IrBlock {
+    pub id: u32,
+    pub label: str,
+    pub insts: Vec<IrInst>,
+    pub term: IrTerm,
+}
+
+/// One formal parameter of an `IrFunction` (bound into local `slot`).
+/// `by_ref` is `true` for `mut` (`Inout`) parameters passed by place.
+@derive(std.Eq, std.Show, bind.Pack)
+pub struct IrParam {
+    pub name: str,
+    pub slot: u32,
+    pub ty: u32,
+    pub by_ref: bool = false,
+}
+
+/// One stack/frame local slot of an `IrFunction`.
+@derive(std.Eq, std.Show, bind.Pack)
+pub struct IrLocal {
+    pub id: u32,
+    pub name: str,
+    pub ty: u32,
+}
+
+/// One monomorphized, typechecked, ownership-checked Blood function.
+@derive(std.Eq, std.Show, bind.Pack)
+pub struct IrFunction {
+    pub name: str,
+    pub pkg: str = "",
+    pub short_name: str = "",
+    pub symbol: str,
+    pub export_name: Option<str> = Option.None,
+    pub is_entry: bool = false,
+    pub params: Vec<IrParam> = [],
+    pub ret_ty: u32 = 0u32,
+    pub locals: Vec<IrLocal> = [],
+    pub reg_types: Vec<u32> = [],
+    pub blocks: Vec<IrBlock> = [],
+    pub attrs: Vec<IrAttr> = [],
+}
+
+/// Recursive compile-time evaluated constant value.
+@derive(std.Eq, std.Show, bind.Pack)
+pub enum IrConstValue {
+    Unit,
+    Bool { value: bool },
+    Int { scalar: IrScalar, bits: u64 },
+    Str { value: str },
+    Array { elems: Vec<IrConstValue> },
+    Tuple { elems: Vec<IrConstValue> },
+    Struct { struct_id: u32, fields: Vec<IrConstValue> },
+    Enum { enum_id: u32, variant_idx: u32, fields: Vec<IrConstValue> },
+    Opaque { desc: str },
+}
+
+/// One compile-time evaluated constant item.
+@derive(std.Eq, std.Show, bind.Pack)
+pub struct IrConst {
+    pub name: str,
+    pub pkg: str = "",
+    pub short_name: str = "",
+    pub symbol: str,
+    pub ty: u32 = 0u32,
+    pub value: IrConstValue = IrConstValue.Unit,
+    pub bytes: Vec<u8> = [],
+    pub int_val: Option<u64> = Option.None,
+    pub attrs: Vec<IrAttr> = [],
+}
+
+/// Complete checked, monomorphized program handed to a pluggable backend.
+@derive(std.Eq, std.Show, bind.Pack)
+pub struct IrProgram {
+    pub schema_version: u32 = IR_SCHEMA_VERSION,
+    pub ptr_bits: u8 = 32u8,
+    pub entry_name: str,
+    pub entry_fn: u32 = 0u32,
+    pub types: Vec<IrType> = [],
+    pub structs: Vec<IrStruct> = [],
+    pub enums: Vec<IrEnum> = [],
+    pub consts: Vec<IrConst> = [],
+    pub functions: Vec<IrFunction> = [],
+}

@@ -926,3 +926,64 @@ Package {
         for u in for_test.units { assert !u.is_root }
     }
 }
+test "manifest parses pluggable backends in Package and Workspace and rejects invalid or shadowed names" {
+    let pkg_src = "Package {\n    name: \"fw\"\n    backends: [\n        Backend { name: \"mcs51\", source: .Path { path: \"../blood-backend-mcs51\" } }\n        Backend { name: \"ebpf\", source: .Git { url: \"github:elithrar/blood-backend-ebpf@v0.1.0\", hash: \"${MPT_HASH_A}\" }, caps: [.Stdio, .Clock], allow_ffi: true }\n        Backend { name: \"z80\", source: .Workspace }\n        Backend { name: \"avr\", source: .Blood }\n    ]\n}\n"
+    let mf = pkg_decode(pkg_src)?
+    assert mf.backends.len() == 4u64
+    assert mf.backends[0].name == "mcs51"
+    assert mf.backends[0].source is DepSource.Path { path: "../blood-backend-mcs51" }
+    assert mf.backends[0].caps is Option.None
+    assert mf.backends[0].effective_caps() == [Cap.Stdio]
+    assert !mf.backends[0].allow_ffi
+
+    assert mf.backends[1].name == "ebpf"
+    assert mf.backends[1].source is DepSource.Git { url: "https://github.com/elithrar/blood-backend-ebpf.git", tag: "v0.1.0", .. }
+    assert mf.backends[1].effective_caps() == [Cap.Stdio, Cap.Clock]
+    assert mf.backends[1].allow_ffi
+
+    assert mf.backends[2].name == "z80" && mf.backends[2].source is DepSource.Workspace
+    assert mf.backends[3].name == "avr" && mf.backends[3].source is DepSource.Blood
+
+    let ws_src = "Workspace {\n    members: [\"app\"]\n    backends: [Backend { name: \"mcs51\", source: .Path { path: \"../b\" } }]\n}\n"
+    let ws = pkg_workspace_decode(ws_src)?
+    assert ws.backends.len() == 1u64 && ws.backends[0].name == "mcs51"
+
+    // Duplicate backend names are refused.
+    let dup_bad: bool = try {
+        let _ = pkg_decode("Package { name: \"x\", backends: [Backend { name: \"mcs51\" }, Backend { name: \"mcs51\" }] }\n")?
+        false
+    } catch {
+        ManifestError.DuplicateKey { field, key, .. } => field == "backends" && key == "mcs51"
+        _ => false
+    }
+    assert dup_bad
+
+    // Built-in LLVM target shadowing and invalid target names are refused.
+    let bad_names: Vec<str> = ["linux-x64", "macos-arm64", "wasm32", "wasi", "MCS51", "8051", "a/b", ""]
+    for bad_name in bad_names {
+        assert !backend_target_name_ok(bad_name)
+        let text = "Package { name: \"x\", backends: [Backend { name: \"${bad_name}\" }] }\n"
+        let refused: bool = try {
+            let _ = pkg_decode(text)?
+            false
+        } catch {
+            ManifestError.WrongShape { field, .. } => field == "name"
+            _ => false
+        }
+        assert refused
+    }
+    assert backend_target_name_ok("mcs51") && backend_target_name_ok("ebpf-v2") && backend_target_name_ok("rv32_custom")
+}
+
+test "fetched manifests cannot register external backends" {
+    provide { std.os.Libc } {
+        let d = mem_files()
+        let decl = "backends: [Backend { name: \"mcs51\", allow_ffi: true }]"
+        disk_replace(mut d, "dep/package.blood", std.bytes.of_str("Package { name: \"dep\", $decl }"))?
+        disk_replace(mut d, "dep/workspace.blood", std.bytes.of_str("Workspace { members: [\"pkg/*\"], $decl }"))?
+        assert pkg_read_package(mut d, "dep/package.blood")?.backends.len() == 1u64
+        assert pkg_read_workspace(mut d, "dep/workspace.blood")?.backends.len() == 1u64
+        assert pkg_read_external_package(mut d, "dep/package.blood")?.backends.is_empty()
+        assert pkg_read_external_workspace(mut d, "dep/workspace.blood")?.backends.is_empty()
+    }
+}

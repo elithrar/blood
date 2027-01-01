@@ -1,0 +1,12 @@
+/// `backend_sdk`: pure-Blood, sans-I/O SDK for pluggable external Blood compiler backends
+/// (`namespace backend_sdk`). Defines the versioned binary IPC wire protocol, target capability
+/// descriptor, checked-program IR (`IrProgram`), `Backend` trait, and Intel HEX helper.
+///
+/// Pure Blood: `caps: []`, zero `unsafe`, zero OS dependencies. Both the Blood compiler driver
+/// and third-party backend packages share this single package so wire types never drift.
+Package {
+    name: "backend_sdk"
+    src: "."
+    caps: []
+    test_caps: []
+}
